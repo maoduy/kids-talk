@@ -17,10 +17,11 @@ install -d -m 755 $APP $APP/voices /etc/kids-talk
 install -d -m 700 /var/lib/kids-talk
 install -m 755 kids_talk_agent.py $APP/kids_talk_agent.py
 install -m 644 kid.html call.html icon.png $APP/
-# Calls: the call window may use the mic and play sound without a prompt.
+# Calls: the call window may use the mic and play sound without a prompt, and the camera (it only starts when
+# the child presses Bật camera).
 mkdir -p /etc/opt/chrome/policies/managed
 cat > /etc/opt/chrome/policies/managed/kids-talk.json <<'POL'
-{"AudioCaptureAllowedUrls": ["http://127.0.0.1:8765"], "AutoplayAllowlist": ["http://127.0.0.1:8765"]}
+{"AudioCaptureAllowedUrls": ["http://127.0.0.1:8765"], "VideoCaptureAllowedUrls": ["http://127.0.0.1:8765"], "AutoplayAllowlist": ["http://127.0.0.1:8765"]}
 POL
 # Calls go through your TURN server (TCP/UDP 3478). If the child's account sits behind a firewall
 # that only allows listed hosts, allow that server too.

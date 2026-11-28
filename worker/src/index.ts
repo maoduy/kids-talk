@@ -22,7 +22,16 @@ export interface Env {
   TURN_SECRET?: string;   // your own coturn's use-auth-secret (TURN REST credentials) …
   TURN_HOST?: string;     // … and its host name
   FIRST_DEVICE?: string;  // id of the computer that uses AGENT_TOKEN (default 'kid1')
+  // iPhone of a child (agent-mobile): Apple push. A .p8 key from developer.apple.com (Keys → APNs).
+  APNS_KEY?: string;      // contents of AuthKey_XXXX.p8 (PEM)
+  APNS_KEY_ID?: string;
+  APNS_TEAM_ID?: string;
+  APNS_TOPIC?: string;    // the app's bundle id, e.g. app.kidstalk.kidsTalkKid
+  HUB?: DurableObjectNamespace<Hub>;   // WebSocket wake-ups (src/hub.ts); without it devices long-poll
 }
+
+export { Hub } from './hub';
+import type { Hub } from './hub';
 
 const SESSION_DAYS = 180;
 const VOICE_DAYS = 30;
@@ -90,6 +99,14 @@ async function getSession(req: Request, env: Env): Promise<{ who: Who } | null> 
   const [exp, who] = body.split('~');
   return Number(exp) > Date.now() ? { who: asWho(who) } : null; // sessions from before Mẹ existed are Bố's
 }
+// The parents' app (agent-mobile in parent mode): a bearer token "pt_…", made from a signed-in browser
+// (/api/app-token) and handed over by QR; kv 'ptok:<sha-256>' = {who, name, at}. Revocable from Cài đặt.
+type AppTok = { who: Who; name: string; at: number; id: string };
+async function appToken(req: Request, env: Env): Promise<AppTok | null> {
+  const a = req.headers.get('authorization') || '';
+  if (!a.startsWith('Bearer pt_')) return null;
+  return await kvGet<AppTok>(env, `ptok:${await sha256hex(a.slice(7))}`);
+}
 async function hasSession(req: Request, env: Env): Promise<boolean> {
   return !!(await getSession(req, env));
 }
@@ -107,9 +124,30 @@ async function kvSet(env: Env, k: string, v: unknown) {
 }
 
 // Long-poll: every parent-side change for a computer bumps ver:<dev>; /agent/wait holds until it moves.
-const WAIT_MAX_S = 25;
-const ONLINE_MS = 45_000;   // a waiting agent checks in at least every WAIT_MAX_S
-const bump = (env: Env, dev: string) => kvSet(env, `ver:${dev}`, Date.now());
+// Computers wait up to 55 s per request, phones 25 s (mobile networks may drop a quiet connection sooner).
+const WAIT_MAX_S = 55;
+const ONLINE_MS = 90_000;   // a device checks in at least every 30 s (WebSocket ping) or WAIT_MAX_S (long-poll)
+const STATUS_FRESH_MS = 60_000;   // a parent looking at the app: the child's status is refreshed at most this often
+// A parent-side change for one device: that device's long-poll wakes, and so do the parents' apps (the other
+// parent sees a message from this one at once, so the web app does not need to poll).
+const bump = async (env: Env, dev: string) => {
+  await setVer(env, dev, Date.now());
+  await bumpParents(env);
+};
+const setVer = async (env: Env, dev: string, v: number) => {
+  await kvSet(env, `ver:${dev}`, v);
+  await wake(env, `d:${dev}`, v);
+};
+// WebSocket: the hub pushes the new version to the connected devices at once (long-poll sees it within 1 s).
+const hub = (env: Env) => env.HUB?.get(env.HUB.idFromName('hub'));
+async function wake(env: Env, tag: string, ver: number) {
+  try { await hub(env)?.notify(tag, ver); } catch (e) { console.log('hub notify failed', String(e)); }
+}
+// Devices on WebSocket do not call /agent/wait or /api/wait: the hub knows when each was last heard (its
+// 30 s ping). Keys 'd:<device id>', 'a:<app id>' → ms.
+async function connected(env: Env): Promise<Record<string, number>> {
+  try { return (await hub(env)?.presence()) || {}; } catch (e) { console.log('hub presence failed', String(e)); return {}; }
+}
 const verOf = async (env: Env, dev: string) => (await kvGet<number>(env, `ver:${dev}`)) || 0;
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
@@ -139,10 +177,36 @@ async function vapidJwt(env: Env, aud: string): Promise<string> {
   const sig = await crypto.subtle.sign({ name: 'ECDSA', hash: 'SHA-256' }, key, enc.encode(`${header}.${claims}`));
   return `${header}.${claims}.${b64url(sig)}`;
 }
-async function notifyParent(env: Env, title: string, body: string) {
-  await kvSet(env, 'last_push', { title, body, at: Date.now() });
+// The parents' phones running the app (parent mode) long-poll /api/wait on 'pver', or get Apple push.
+const bumpParents = async (env: Env) => {
+  const v = Date.now();
+  await kvSet(env, 'pver', v);
+  await wake(env, 'p', v);
+};
+// Which parents a child's call rings: target 'bo' | 'me', or NULL = both.
+const targets = (t: string | null | undefined): Who[] => (t === 'bo' || t === 'me' ? [t] : ['bo', 'me']);
+// The parents' apps (app tokens): id -> who.
+async function appWhos(env: Env): Promise<Map<string, Who>> {
+  const { results } = await env.DB.prepare("SELECT v FROM kv WHERE k LIKE 'ptok:%'").all<{ v: string }>();
+  return new Map(results.map((r) => JSON.parse(r.v) as AppTok).map((t) => [t.id, t.who]));
+}
+async function pushParents(env: Env, kind: 'alert' | 'voip', payload: Record<string, unknown>, to: Who[]) {
+  if (!apnsReady(env)) return;
+  const whos = await appWhos(env);
+  const { results } = await env.DB.prepare("SELECT k FROM kv WHERE k LIKE 'apns:p:%'").all<{ k: string }>();
+  await Promise.all(results.filter((r) => to.includes(whos.get(r.k.slice(7)) as Who)).map((r) => pushApns(env, r.k, kind, payload)));
+}
+async function notifyParent(env: Env, title: string, body: string, voip?: Record<string, unknown>, to: Who[] = ['bo', 'me']) {
+  await bumpParents(env);
+  // Text from a child may be encrypted ("e1:"): Apple's servers must not see it, the app decrypts after opening.
+  const shown = (s: string, alt: string) => (isEnc(s) ? alt : s.slice(0, 200));
+  await (voip ? pushParents(env, 'voip', voip, to)
+    : pushParents(env, 'alert', alertPush(shown(title, 'Gọi điện - Nhắn tin con'), shown(body, 'Mở ứng dụng để đọc')), to));
+  for (const w of to) await kvSet(env, `last_push:${w}`, { title, body, at: Date.now() });
   if (!env.VAPID_PRIVATE_JWK) return;
-  const { results } = await env.DB.prepare('SELECT endpoint FROM push_subs').all<{ endpoint: string }>();
+  // A subscription from before push_subs.who (NULL) gets everything until the browser subscribes again.
+  const { results } = await env.DB.prepare(`SELECT endpoint FROM push_subs WHERE who IS NULL OR who IN (${to.map(() => '?').join(',')})`)
+    .bind(...to).all<{ endpoint: string }>();
   await Promise.all(
     results.map(async ({ endpoint }) => {
       try {
@@ -159,6 +223,62 @@ async function notifyParent(env: Env, title: string, body: string) {
       }
     }),
   );
+}
+
+// ---------- Apple push to a child's iPhone (agent-mobile) ----------
+// iOS does not let the app keep a long-poll open in the background, so the relay wakes it: an alert push for
+// messages and tasks (no content: it may be encrypted, and the relay must not see it anyway), a VoIP push
+// (PushKit → CallKit) for calls. Tokens come from /agent/push and live in kv 'apns:<dev>'.
+// Android phones keep the long-poll in a foreground service like the computers do: nothing to send.
+type Apns = { alert?: string; voip?: string; sandbox?: boolean; at?: number };
+let APNS_JWT: { tok: string; at: number } | null = null;
+async function apnsJwt(env: Env): Promise<string> {
+  if (APNS_JWT && Date.now() - APNS_JWT.at < 40 * 60_000) return APNS_JWT.tok;   // Apple: refresh within 20-60 min
+  const pem = (env.APNS_KEY || '').replace(/-----[^-]+-----/g, '').replace(/\s+/g, '');
+  const key = await crypto.subtle.importKey('pkcs8', unb64url(pem),
+    { name: 'ECDSA', namedCurve: 'P-256' }, false, ['sign']);
+  const head = b64url(enc.encode(JSON.stringify({ alg: 'ES256', kid: env.APNS_KEY_ID })));
+  const claims = b64url(enc.encode(JSON.stringify({ iss: env.APNS_TEAM_ID, iat: Math.floor(Date.now() / 1000) })));
+  const sig = await crypto.subtle.sign({ name: 'ECDSA', hash: 'SHA-256' }, key, enc.encode(`${head}.${claims}`));
+  APNS_JWT = { tok: `${head}.${claims}.${b64url(sig)}`, at: Date.now() };
+  return APNS_JWT.tok;
+}
+const apnsReady = (env: Env) => !!(env.APNS_KEY && env.APNS_KEY_ID && env.APNS_TEAM_ID && env.APNS_TOPIC);
+async function apnsOf(env: Env, dev: string) {
+  return apnsReady(env) ? await kvGet<Apns>(env, `apns:${dev}`) : null;
+}
+// A child's iPhone: kv 'apns:<dev>'. A parent's iPhone (the app in parent mode): kv 'apns:p:<token id>'.
+async function pushPhone(env: Env, dev: string, kind: 'alert' | 'voip', payload: Record<string, unknown>) {
+  return pushApns(env, `apns:${dev}`, kind, payload);
+}
+// kind 'alert': a visible notification; 'voip': an incoming call (payload read by AppDelegate.swift).
+async function pushApns(env: Env, kvKey: string, kind: 'alert' | 'voip', payload: Record<string, unknown>) {
+  const t = apnsReady(env) ? await kvGet<Apns>(env, kvKey) : null;
+  const token = kind === 'voip' ? t?.voip : t?.alert;
+  if (!t || !token) return;
+  const host = t.sandbox ? 'api.sandbox.push.apple.com' : 'api.push.apple.com';
+  try {
+    const r = await fetch(`https://${host}/3/device/${token}`, {
+      method: 'POST',
+      headers: {
+        authorization: `bearer ${await apnsJwt(env)}`,
+        'apns-topic': kind === 'voip' ? `${env.APNS_TOPIC}.voip` : env.APNS_TOPIC!,
+        'apns-push-type': kind,
+        'apns-priority': '10',
+        'apns-expiration': String(Math.floor(Date.now() / 1000) + (kind === 'voip' ? 60 : 86400)),
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify(payload),
+    });
+    if (r.status === 410 || (r.status === 400 && /BadDeviceToken/.test(await r.clone().text()))) {
+      await kvSet(env, kvKey, { ...t, [kind === 'voip' ? 'voip' : 'alert']: undefined });
+    } else if (!r.ok) console.log('apns failed', kind, r.status, await r.text());
+  } catch (e) {
+    console.log('apns error', String(e));
+  }
+}
+function alertPush(title: string, body: string) {
+  return { aps: { alert: { title, body }, sound: 'default', 'interruption-level': 'time-sensitive', 'thread-id': 'kids-talk' } };
 }
 
 // ---------- children's computers (devices) ----------
@@ -197,8 +317,11 @@ type Call = {
   id: string; dir: 'down' | 'up'; caller: string; answerer: string | null; state: string; reason: string | null;
   ended_by: string | null; offer: string; answer: string | null; created_at: number; answered_at: number | null;
   ended_at: number | null; p_seen: number | null; k_seen: number | null; auto: number; device: string;
+  target: string | null;   // dir 'up': 'bo' | 'me', NULL = both parents
 };
-const CALL_PUBLIC = 'id,device,dir,caller,answerer,state,reason,auto,created_at,answered_at,ended_at';
+const CALL_PUBLIC = 'id,device,dir,caller,answerer,state,reason,auto,target,created_at,answered_at,ended_at';
+// A child's call to one parent is that parent's alone: the other one does not see it ring and cannot take it.
+const forMe = (c: { dir: string; target?: string | null }, who: Who) => c.dir !== 'up' || !c.target || c.target === who;
 
 async function iceServers(env: Env): Promise<RTCIceServerLike[]> {
   const stun = [{ urls: ['stun:stun.cloudflare.com:3478'] }];
@@ -248,7 +371,7 @@ function callNote(c: Call, reason: string, by: string, now: number): string {
   const lost = reason === 'lost' ? ' · mất kết nối' : '';
   if (c.answered_at) {
     const len = mmss(now - c.answered_at);
-    return c.dir === 'down' ? `📞 ${P} gọi cho con${c.auto ? ' (máy tự trả lời)' : ''} · ${len}${lost}` : `📞 Con gọi · ${WHO_NAME[c.answerer || ''] || 'bố mẹ'} nghe · ${len}${lost}`;
+    return c.dir === 'down' ? `📞 ${P} gọi cho con${c.auto ? ' (máy tự trả lời)' : ''} · ${len}${lost}` : `📞 Con gọi ${WHO_NAME[c.target || ''] || 'bố mẹ'} · ${WHO_NAME[c.answerer || ''] || 'bố mẹ'} nghe · ${len}${lost}`;
   }
   if (c.dir === 'down') {
     if (c.auto) return reason === 'cancelled' ? `📞 ${P} gọi tự trả lời rồi tắt máy` : `📞 ${P} gọi tự trả lời nhưng máy không kết nối được`;
@@ -258,22 +381,39 @@ function callNote(c: Call, reason: string, by: string, now: number): string {
     if (reason === 'nologin') return `📞 ${P} gọi nhưng con chưa đăng nhập máy`;
     return `📞 ${P} gọi, con chưa nghe máy`;
   }
+  const T = WHO_NAME[c.target || ''] || 'bố mẹ';
   if (reason === 'declined') return `📞 ${WHO_NAME[by] || 'Bố mẹ'} từ chối cuộc gọi của con`;
-  if (reason === 'cancelled') return '📞 Con gọi rồi tắt máy';
-  return '📞 Con gọi, bố mẹ chưa nghe máy';
+  if (reason === 'cancelled') return `📞 Con gọi ${T} rồi tắt máy`;
+  return `📞 Con gọi ${T}, ${T} chưa nghe máy`;
 }
+// How a call went: 'direct' (device to device) or 'turn' (through the TURN relay), told by the side that hangs up.
+// For sizing TURN: SELECT via, COUNT(*) FROM calls WHERE answered_at IS NOT NULL GROUP BY via
+async function setVia(env: Env, id: string, via: unknown) {
+  if (via === 'direct' || via === 'turn') await env.DB.prepare('UPDATE calls SET via=? WHERE id=? AND via IS NULL').bind(via, id).run();
+}
+// The caller started with the camera on (kv 'cvid:<id>' while the call lasts): the ringing screen says so.
+const isVideo = async (env: Env, c: Call) => c.state !== 'ended' && !!(await kvGet<number>(env, `cvid:${c.id}`));
+// The device that answered a child's call (a random id it sends with answer and end): kv 'cleg:<call id>'.
+const legOk = (v: unknown): v is string => typeof v === 'string' && /^[\w-]{6,40}$/.test(v);
+// Trickle ICE (kv 'ctr:<id>' while the call lasts): the caller sent its offer at once, before its ICE candidates,
+// and keeps sending its whole SDP again as candidates come (POST …/sdp); the answerer may then answer at once
+// too and do the same. Each side adds the other's new candidates from the SDP it reads. A side that does not
+// know trickle reads the SDP only when it answers or connects, and finds the candidates gathered by then.
+const isTrickle = async (env: Env, c: Call) => c.state !== 'ended' && !!(await kvGet<number>(env, `ctr:${c.id}`));
 async function endCall(env: Env, ctx: ExecutionContext, c: Call, reason: string, by: string) {
   const now = Date.now();
+  await env.DB.prepare('DELETE FROM kv WHERE k IN (?,?,?)').bind(`cvid:${c.id}`, `cleg:${c.id}`, `ctr:${c.id}`).run();
   const r = await env.DB.prepare("UPDATE calls SET state='ended', reason=?, ended_by=?, ended_at=? WHERE id=? AND state!='ended'")
     .bind(reason, by, now, c.id)
     .run();
   if (!r.meta.changes) return;
   const note = callNote(c, reason, by, now);
+  await bumpParents(env);
   await env.DB.prepare("INSERT INTO messages(sender,body,speak,created_at,device) VALUES('he',?,0,?,?)").bind(note, now, c.device).run();
   await bump(env, c.device);
   if (c.dir === 'up' && !c.answered_at && reason !== 'declined') {
     const name = (await devices(env)).find((d) => d.id === c.device)?.name || 'Con';
-    ctx.waitUntil(notifyParent(env, `📞 Cuộc gọi nhỡ từ ${name}`, note));
+    ctx.waitUntil(notifyParent(env, `📞 Cuộc gọi nhỡ từ ${name}`, note, undefined, targets(c.target)));
   }
 }
 async function sweepCalls(env: Env, ctx: ExecutionContext) {
@@ -294,6 +434,22 @@ async function openCall(env: Env, ctx: ExecutionContext, dev: string) {
 async function openCalls(env: Env, ctx: ExecutionContext) {
   await sweepCalls(env, ctx);
   return (await env.DB.prepare(`SELECT ${CALL_PUBLIC} FROM calls WHERE state!='ended' ORDER BY created_at DESC`).all()).results;
+}
+// How many of a parent's devices a call can ring: browsers with push, iPhones with Apple push, and apps
+// (Android, the computer program) that long-polled /api/wait in the last minute.
+async function reach(env: Env, to: Who[], now: number): Promise<number> {
+  const IN = `(${to.map(() => '?').join(',')})`;
+  const web = await env.DB.prepare(`SELECT COUNT(*) AS n FROM push_subs WHERE who IS NULL OR who IN ${IN}`).bind(...to).first<{ n: number }>();
+  let n = env.VAPID_PRIVATE_JWK ? web?.n || 0 : 0;
+  const whos = await appWhos(env);
+  const ws = await connected(env);
+  for (const [id, w] of whos) {
+    if (!to.includes(w)) continue;
+    const seen = Math.max((await kvGet<number>(env, `pseen:${id}`)) || 0, ws[`a:${id}`] || 0);
+    const apns = apnsReady(env) ? await kvGet<Apns>(env, `apns:p:${id}`) : null;
+    if ((seen && now - seen < ONLINE_MS) || apns?.voip) n++;
+  }
+  return n;
 }
 const getCall = (env: Env, id: string) => env.DB.prepare('SELECT * FROM calls WHERE id=?').bind(id).first<Call>();
 const sdpOk = (s: unknown) => typeof s === 'string' && (s.startsWith('v=0') || s.startsWith('e1:')) && s.length < 60000;
@@ -328,6 +484,24 @@ async function handleAuth(req: Request, env: Env, path: string): Promise<Respons
 
   if (path === '/auth/status') {
     return json({ loggedIn: await hasSession(req, env), hasPasskeys: (await passkeyCount(env)) > 0 });
+  }
+
+  // The parents' app without a browser: the setup code (first parent, nothing paired yet) or an invite code
+  // gives an app token, like a passkey would give a session.
+  if (path === '/auth/app' && req.method === 'POST') {
+    const code = String(body.code || '').trim();
+    const apps = await env.DB.prepare("SELECT COUNT(*) AS n FROM kv WHERE k LIKE 'ptok:%'").first<{ n: number }>();
+    let allowed = false;
+    if (code && (await passkeyCount(env)) === 0 && !apps?.n && timingSafeEq(code, env.SETUP_CODE)) allowed = true;
+    else if (code && (await env.KV.get(`invite:${code}`))) {
+      allowed = true;
+      await env.KV.delete(`invite:${code}`);
+    }
+    if (!allowed) return bad('Mã không đúng hoặc đã hết hạn', 403);
+    const tok = 'pt_' + randomId(32);
+    const who = asWho(body.who);
+    await kvSet(env, `ptok:${await sha256hex(tok)}`, { who, name: String(body.name || '').trim().slice(0, 40) || 'Điện thoại', at: Date.now(), id: randomId(6) });
+    return json({ token: tok, who });
   }
 
   if (path === '/auth/register/options') {
@@ -413,7 +587,8 @@ async function handleAuth(req: Request, env: Env, path: string): Promise<Respons
 
 // ---------- parent API ----------
 async function handleApi(req: Request, env: Env, ctx: ExecutionContext, path: string): Promise<Response> {
-  const sess = await getSession(req, env);
+  const app = await appToken(req, env);
+  const sess = app ? { who: app.who } : await getSession(req, env);
   if (!sess) return bad('Chưa đăng nhập', 401);
   const who = sess.who;
   const now = Date.now();
@@ -439,20 +614,49 @@ async function handleApi(req: Request, env: Env, ctx: ExecutionContext, path: st
     )
       .bind(now - 7 * 86400_000, ...ids)
       .all();
+    // All devices in 2 queries (not 6 per device).
     const all = await devices(env);
+    const keys = all.flatMap((d) => [dk('status', d.id), dk('last_seen', d.id), dk('lock', d.id), `sched:${d.id}`, `sreq:${d.id}`]);
+    const kv = new Map<string, unknown>();
+    if (keys.length) {
+      const { results } = await env.DB.prepare(`SELECT k, v FROM kv WHERE k IN (${keys.map(() => '?').join(',')})`).bind(...keys).all<{ k: string; v: string }>();
+      for (const r of results) kv.set(r.k, JSON.parse(r.v));
+    }
+    const { results: shotRows } = await env.DB.prepare(
+      "SELECT * FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY device ORDER BY id DESC) AS rn FROM commands WHERE kind='shot') WHERE rn<=3 ORDER BY id DESC",
+    ).all<any>();
+    const live = qs.get('live') === '1';   // a parent is looking (web app / phone app open), not a background check
     const devs = [];
+    const ws = await connected(env);
     for (const d of all) {
-      const shots = await env.DB.prepare("SELECT * FROM commands WHERE kind='shot' AND device=? ORDER BY id DESC LIMIT 3").bind(d.id).all();
+      const status = kv.get(dk('status', d.id)) as { at?: number } | undefined;
+      const lastSeen = Math.max((kv.get(dk('last_seen', d.id)) as number) || 0, ws[`d:${d.id}`] || 0) || null;
+      // The child's device uploads its status when it changes (checked every 30 min); while a parent looks, ask for a fresh one.
+      if (live && lastSeen && now - lastSeen < ONLINE_MS && now - (status?.at || 0) > STATUS_FRESH_MS
+        && now - ((kv.get(`sreq:${d.id}`) as number) || 0) > STATUS_FRESH_MS) {
+        await kvSet(env, `sreq:${d.id}`, now);
+        await setVer(env, d.id, now);   // wakes only that device (not the parents: nothing new for them yet)
+      }
       devs.push({
         ...d,
-        status: await kvGet(env, dk('status', d.id)),
-        lastSeen: await kvGet(env, dk('last_seen', d.id)),
-        lock: await kvGet(env, dk('lock', d.id)),
-        shots: shots.results,
+        status: status || null,
+        lastSeen,
+        online: !!lastSeen && now - lastSeen < ONLINE_MS,
+        lock: kv.get(dk('lock', d.id)) || null,
+        sched: kv.get(`sched:${d.id}`) || null,
+        shots: shotRows.filter((r) => r.device === d.id).map(({ rn, ...r }) => r),
       });
     }
-    const calls = await openCalls(env, ctx);
+    const calls = (await openCalls(env, ctx)).filter((c: any) => forMe(c, who));
+    // ?missed_since=<ms>: a child's calls to this parent that nobody answered (the parents' computer program
+    // shows them, also the ones from while it was off or asleep).
+    const ms = Number(qs.get('missed_since') || 0);
+    const missed = ms ? (await env.DB.prepare(
+      `SELECT ${CALL_PUBLIC} FROM calls WHERE dir='up' AND state='ended' AND answered_at IS NULL AND reason!='declined'
+       AND ended_at>? AND (target IS NULL OR target=?) ORDER BY ended_at LIMIT 50`,
+    ).bind(Math.max(ms, now - 7 * 86400_000), who).all()).results : undefined;
     return json({
+      missed,
       messages: msgs.results,
       receipts: receipts.results,
       tasks: tasks.results.filter((t: any) => !t.deleted),
@@ -481,6 +685,8 @@ async function handleApi(req: Request, env: Env, ctx: ExecutionContext, path: st
         .first<{ id: number }>();
       ids.push(r?.id);
       await bump(env, d.id);
+      ctx.waitUntil(pushPhone(env, d.id, 'alert', alertPush(`${WHO_NAME[who]} nhắn` + (rp ? ' 🔁' : ''),
+        isEnc(text) ? 'Mở ứng dụng để đọc tin' : text.slice(0, 200))));
     }
     return json({ ok: true, id: ids[0], ids });
   }
@@ -504,6 +710,7 @@ async function handleApi(req: Request, env: Env, ctx: ExecutionContext, path: st
         .first<{ id: number }>();
       ids.push(r?.id);
       await bump(env, d.id);
+      ctx.waitUntil(pushPhone(env, d.id, 'alert', alertPush(`🎤 ${WHO_NAME[who]} gửi tin nhắn thoại`, 'Mở ứng dụng để nghe')));
     }
     return json({ ok: true, id: ids[0], ids });
   }
@@ -522,6 +729,8 @@ async function handleApi(req: Request, env: Env, ctx: ExecutionContext, path: st
         .bind(randomId(9), title, due, who, now, d.id)
         .run();
       await bump(env, d.id);
+      ctx.waitUntil(pushPhone(env, d.id, 'alert', alertPush(`✅ ${WHO_NAME[who]} giao việc`,
+        isEnc(title) ? 'Mở ứng dụng để xem' : title.slice(0, 200))));
     }
     return json({ ok: true });
   }
@@ -566,34 +775,83 @@ async function handleApi(req: Request, env: Env, ctx: ExecutionContext, path: st
   }
 
 
+  // Allowed hours ("giờ dùng máy"): outside them the device locks itself (decided on the device, by its own
+  // clock, so it works offline). days: {"0".."6" (0 = Sunday): [["07:00","21:00"], …]}. Not encrypted: the
+  // relay already sees the lock state. `extra_until`: "Cho thêm giờ", allowed until then whatever the schedule.
+  if (path === '/api/schedule' && req.method === 'POST') {
+    const to = await pickDevices(env, body.devices);
+    if (!to.length) return bad('Chưa chọn máy');
+    const hm = /^([01]\d|2[0-3]):[0-5]\d$/;
+    const days: Record<string, string[][]> = {};
+    for (let i = 0; i < 7; i++) {
+      const w = Array.isArray(body.days?.[i]) ? body.days[i] : [];
+      days[i] = w
+        .filter((x: unknown) => Array.isArray(x) && hm.test(x[0]) && hm.test(x[1]) && x[0] < x[1])
+        .slice(0, 4)
+        .map((x: string[]) => [x[0], x[1]]);
+    }
+    for (const d of to) {
+      const old = (await kvGet<any>(env, `sched:${d.id}`)) || {};
+      await kvSet(env, `sched:${d.id}`, { on: !!body.on, days, extra_until: old.extra_until || null, by: who, at: now });
+      await bump(env, d.id);
+    }
+    return json({ ok: true });
+  }
+  if (path === '/api/schedule/extra' && req.method === 'POST') {
+    const [d] = await pickDevices(env, body.device || FIRST);
+    if (!d) return bad('Không có máy này', 404);
+    const min = Math.max(0, Math.min(12 * 60, Number(body.minutes) || 0));
+    const old = (await kvGet<any>(env, `sched:${d.id}`)) || { on: false, days: {} };
+    await kvSet(env, `sched:${d.id}`, { ...old, extra_until: min ? now + min * 60_000 : null, extra_by: who });
+    await bump(env, d.id);
+    return json({ ok: true });
+  }
+
   if (path === '/api/ice') return json({ iceServers: await iceServers(env) });
   if (path === '/api/call' && req.method === 'POST') {
     if (!sdpOk(body.offer)) return bad('offer?');
     if (keyFp && !isEnc(body.offer)) return bad(NEED_KEY, 409);
     const [d] = await pickDevices(env, body.device || FIRST);
     if (!d) return bad('Không có máy này', 404);
-    const seen = await kvGet<number>(env, dk('last_seen', d.id));
-    if (!seen || now - seen > ONLINE_MS) return bad(`Máy của ${d.name} đang tắt hoặc mất mạng`, 409);
-    const lock = await kvGet<any>(env, dk('lock', d.id));
-    const auto = body.auto === true ? 1 : 0;   // auto-answer works on a locked laptop too
-    if (!auto && lock?.on && (!lock.until || lock.until > now)) return bad(`Máy của ${d.name} đang khóa, mở khóa trước rồi gọi`, 409);
+    const seen = Math.max((await kvGet<number>(env, dk('last_seen', d.id))) || 0, (await connected(env))[`d:${d.id}`] || 0);
+    const voip = (await apnsOf(env, d.id))?.voip;
+    if (!voip && (!seen || now - seen > ONLINE_MS)) return bad(`Máy của ${d.name} đang tắt hoặc mất mạng`, 409);
+    // A locked device still takes the parents' calls: the agent lets the lock step aside for the call.
+    const auto = body.auto === true ? 1 : 0;
     if (await openCall(env, ctx, d.id)) return bad(`${d.name} đang có cuộc gọi khác`, 409);
     const id = randomId(9);
     await env.DB.prepare("INSERT INTO calls(id,dir,caller,state,offer,created_at,p_seen,auto,device) VALUES(?,'down',?,'ringing',?,?,?,?,?)")
       .bind(id, who, body.offer, now, now, auto, d.id)
       .run();
+    if (body.video === true && !auto) await kvSet(env, `cvid:${id}`, 1);   // a video call: "Bố đang gọi video"
+    if (body.trickle === true) await kvSet(env, `ctr:${id}`, 1);
     await bump(env, d.id);
+    if (voip) ctx.waitUntil(pushPhone(env, d.id, 'voip', { id, caller: who, name: WHO_NAME[who], auto }));
     return json({ ok: true, id });
   }
-  const cm = path.match(/^\/api\/call\/([\w-]+)(\/answer|\/end)?$/);
+  const cm = path.match(/^\/api\/call\/([\w-]+)(\/answer|\/end|\/sdp)?$/);
   if (cm) {
     await sweepCalls(env, ctx);
     const c = await getCall(env, cm[1]);
     if (!c) return bad('Không thấy cuộc gọi', 404);
+    if (cm[2] && !forMe(c, who)) return bad(`Con gọi ${WHO_NAME[c.target || '']}`, 403);
     if (!cm[2] && req.method === 'GET') {
       if (c.state !== 'ended' && (c.dir === 'down' || c.answerer === who))
         await env.DB.prepare('UPDATE calls SET p_seen=? WHERE id=?').bind(now, c.id).run();
-      return json({ ...c, offer: c.dir === 'up' ? c.offer : undefined, answer: c.dir === 'down' ? c.answer : undefined });
+      return json({ ...c, offer: c.dir === 'up' ? c.offer : undefined, answer: c.dir === 'down' ? c.answer : undefined, video: await isVideo(env, c), trickle: await isTrickle(env, c) });
+    }
+    // Trickle ICE: our SDP again, with the candidates gathered since. Ours: the offer of a call we made, the answer
+    // of a child's call this device answered.
+    if (cm[2] === '/sdp' && req.method === 'POST') {
+      if (!sdpOk(body.sdp)) return bad('sdp?');
+      if (keyFp && !isEnc(body.sdp)) return bad(NEED_KEY, 409);
+      if (c.state === 'ended') return bad('Cuộc gọi đã kết thúc', 409);
+      if (c.dir === 'down' && c.caller === who) {
+        await env.DB.prepare("UPDATE calls SET offer=? WHERE id=? AND state!='ended'").bind(body.sdp, c.id).run();
+      } else if (c.dir === 'up' && c.state === 'active' && c.answerer === who && body.from === (await kvGet<string>(env, `cleg:${c.id}`))) {
+        await env.DB.prepare("UPDATE calls SET answer=? WHERE id=? AND state='active'").bind(body.sdp, c.id).run();
+      } else return bad('Không phải cuộc gọi của máy này', 403);
+      return json({ ok: true });
     }
     if (cm[2] === '/answer' && req.method === 'POST') {
       if (!sdpOk(body.answer)) return bad('answer?');
@@ -604,9 +862,17 @@ async function handleApi(req: Request, env: Env, ctx: ExecutionContext, path: st
         .bind(body.answer, who, now, now, now, c.id)
         .run();
       if (!r.meta.changes) return bad(c.answerer ? `${WHO_NAME[c.answerer]} đã nghe máy` : 'Cuộc gọi đã kết thúc', 409);
+      if (legOk(body.from)) await kvSet(env, `cleg:${c.id}`, body.from);
       return json({ ok: true });
     }
     if (cm[2] === '/end' && req.method === 'POST') {
+      // A child's call rings every device of the parent(s). Once one device has answered, Từ chối / Kết thúc on
+      // another device (still showing it) must not end that conversation: only the answering device can.
+      if (c.state === 'active' && c.dir === 'up') {
+        const leg = await kvGet<string>(env, `cleg:${c.id}`);
+        if (leg && body.from !== leg) return json({ ok: true, ignored: 'answered on another device' });
+      }
+      await setVia(env, c.id, body.via);
       if (c.state !== 'ended') await endCall(env, ctx, c, c.state === 'ringing' ? (c.dir === 'down' ? 'cancelled' : 'declined') : 'hangup', who);
       return json({ ok: true });
     }
@@ -640,14 +906,16 @@ async function handleApi(req: Request, env: Env, ctx: ExecutionContext, path: st
   if (path === '/api/push/subscribe' && req.method === 'POST') {
     const ep = String(body.endpoint || '');
     if (!/^https:\/\//.test(ep)) return bad('endpoint?');
-    await env.DB.prepare('INSERT OR IGNORE INTO push_subs(endpoint,created_at) VALUES(?,?)').bind(ep, now).run();
+    await env.DB.prepare('INSERT INTO push_subs(endpoint,created_at,who) VALUES(?,?,?) ON CONFLICT(endpoint) DO UPDATE SET who=excluded.who')
+      .bind(ep, now, who).run();
     return json({ ok: true });
   }
   if (path === '/api/push/test' && req.method === 'POST') {
-    ctx.waitUntil(notifyParent(env, 'Gọi điện - Nhắn tin con', 'Thông báo thử — đã bật thành công'));
+    ctx.waitUntil(notifyParent(env, 'Gọi điện - Nhắn tin con', 'Thông báo thử — đã bật thành công', undefined, [who]));
     return json({ ok: true });
   }
-  if (path === '/api/notify-preview') return json((await kvGet(env, 'last_push')) || { title: 'Gọi điện - Nhắn tin con', body: 'Có tin mới' });
+  if (path === '/api/notify-preview')
+    return json((await kvGet(env, `last_push:${who}`)) || { title: 'Gọi điện - Nhắn tin con', body: 'Có tin mới' });
 
   if (path === '/api/invite' && req.method === 'POST') {
     const code = String(Math.floor(100000 + Math.random() * 900000));
@@ -655,6 +923,62 @@ async function handleApi(req: Request, env: Env, ctx: ExecutionContext, path: st
     return json({ code });
   }
   if (path === '/api/devices') return json({ devices: await devices(env) });
+
+  // Parents' app tokens. Only a passkey session makes one (an app cannot make more apps).
+  if (path === '/api/app-token' && req.method === 'POST') {
+    if (app) return bad('Tạo mã từ trình duyệt đã đăng nhập', 403);
+    const tok = 'pt_' + randomId(32);
+    const id = randomId(6);
+    const name = String(body.name || '').trim().slice(0, 40) || 'Điện thoại';
+    const forWho = body.who === 'bo' || body.who === 'me' ? body.who : who;   // Bố may set up Mẹ's phone
+    await kvSet(env, `ptok:${await sha256hex(tok)}`, { who: forWho, name, at: now, id });
+    return json({ token: tok, id, who: forWho });
+  }
+  if (path === '/api/app-tokens' && req.method === 'GET') {
+    const { results } = await env.DB.prepare("SELECT v FROM kv WHERE k LIKE 'ptok:%'").all<{ v: string }>();
+    return json({ apps: results.map((r) => JSON.parse(r.v)).map(({ id, who: w, name, at }) => ({ id, who: w, name, at })), me: app?.id || null });
+  }
+  if (path === '/api/app-token/revoke' && req.method === 'POST') {
+    const { results } = await env.DB.prepare("SELECT k, v FROM kv WHERE k LIKE 'ptok:%'").all<{ k: string; v: string }>();
+    for (const r of results) {
+      if (JSON.parse(r.v).id !== body.id) continue;
+      await env.DB.prepare('DELETE FROM kv WHERE k IN (?,?,?)').bind(r.k, `apns:p:${body.id}`, `pseen:${body.id}`).run();
+    }
+    return json({ ok: true });
+  }
+  // A parent's iPhone registers its Apple push tokens (same shape as /agent/push).
+  if (path === '/api/push/apns' && req.method === 'POST') {
+    if (!app) return bad('Chỉ cho ứng dụng', 403);
+    const hex = (v: unknown) => (typeof v === 'string' && /^[0-9a-f]{32,200}$/.test(v) ? v : undefined);
+    const k = `apns:p:${app.id}`;
+    const old = (await kvGet<Apns>(env, k)) || {};
+    await kvSet(env, k, { alert: hex(body.alert) ?? old.alert, voip: hex(body.voip) ?? old.voip, sandbox: !!body.sandbox, at: now });
+    return json({ ok: true, apns: apnsReady(env) });
+  }
+  // WebSocket for the parents (web app, phone app, computer program): see src/hub.ts. /api/wait is the fallback.
+  if (path === '/api/ws') {
+    const h = hub(env);
+    if (!h) return bad('Chưa bật WebSocket', 404);
+    if ((req.headers.get('upgrade') || '').toLowerCase() !== 'websocket') return bad('websocket?', 426);
+    const origin = req.headers.get('origin');
+    if (!app && origin && origin !== new URL(req.url).origin) return bad('origin', 403);
+    if (app) await kvSet(env, `pseen:${app.id}`, now);
+    const ver = (await kvGet<number>(env, 'pver')) || 0;
+    return h.fetch(new Request(`https://hub/ws?tag=p&key=${app ? 'a:' + app.id : 'p'}&ver=${ver}`, req));
+  }
+  // Long-poll for the parents' app: returns when something from a child changes (or after WAIT_MAX_S).
+  if (path === '/api/wait' && req.method === 'GET') {
+    const qs = new URL(req.url).searchParams;
+    const known = Number(qs.get('ver') || 0);
+    const end = now + Math.max(0, Math.min(WAIT_MAX_S, Number(qs.get('t')) || WAIT_MAX_S)) * 1000;
+    if (app) await kvSet(env, `pseen:${app.id}`, now);   // this app rings when a child calls (see /agent/call reach)
+    let v = (await kvGet<number>(env, 'pver')) || 0;
+    while (v === known && Date.now() < end) {
+      await sleep(1000);
+      v = (await kvGet<number>(env, 'pver')) || 0;
+    }
+    return json({ ver: v, changed: v !== known });
+  }
   // Pairing a child's computer from the app: the phone makes the token (and keeps the family key); the relay
   // stores only the token's sha-256.
   if (path === '/api/device' && req.method === 'POST') {
@@ -665,6 +989,27 @@ async function handleApi(req: Request, env: Env, ctx: ExecutionContext, path: st
       .bind(id, name, body.token_hash, now)
       .run();
     if (!r.meta.changes) return bad('Đã có máy tên này', 409);
+    return json({ ok: true });
+  }
+  // Remove a child's device (paired by mistake, or given away): its token stops working at once, and its
+  // messages, tasks, calls, commands, lock, status and allowed hours go with it. The first device (FIRST_DEVICE)
+  // keeps its data under the old unprefixed keys, so it cannot be removed here.
+  if (path === '/api/device/delete' && req.method === 'POST') {
+    const id = String(body.id || '');
+    if (id === FIRST) return bad('Không xoá được máy đầu tiên của gia đình', 409);
+    const d = await env.DB.prepare('SELECT id FROM devices WHERE id=?').bind(id).first();
+    if (!d) return bad('Không có máy này', 404);
+    await env.DB.batch([
+      env.DB.prepare('DELETE FROM devices WHERE id=?').bind(id),
+      env.DB.prepare('DELETE FROM messages WHERE device=?').bind(id),
+      env.DB.prepare('DELETE FROM tasks WHERE device=?').bind(id),
+      env.DB.prepare('DELETE FROM commands WHERE device=?').bind(id),
+      env.DB.prepare('DELETE FROM calls WHERE device=?').bind(id),
+      env.DB.prepare('DELETE FROM kv WHERE k IN (?,?,?,?,?,?,?)').bind(
+        `last_seen:${id}`, `lock:${id}`, `status:${id}`, `ver:${id}`, `sched:${id}`, `apns:${id}`, `sreq:${id}`,
+      ),
+    ]);
+    await bumpParents(env);
     return json({ ok: true });
   }
   // The family key's fingerprint: set once by the first phone; `replace` starts over with a new key.
@@ -748,7 +1093,12 @@ async function handleAgent(req: Request, env: Env, ctx: ExecutionContext, path: 
         console.log('op failed', JSON.stringify(op), String(e));
       }
     }
-    if (body.status) await kvSet(env, dk('status', D), { ...body.status, at: now });
+    if (applied.length) await bumpParents(env);
+    if (body.status) {
+      await kvSet(env, dk('status', D), { ...body.status, at: now });
+      // A parent asked for it (sreq, see /api/state?live=1): wake the parents' apps to show it.
+      if (!applied.length && now - ((await kvGet<number>(env, `sreq:${D}`)) || 0) < 2 * STATUS_FRESH_MS) await bumpParents(env);
+    }
     await kvSet(env, dk('last_seen', D), now);
     for (const [t, b] of pushes.slice(-3)) ctx.waitUntil(notifyParent(env, t, b));
 
@@ -773,11 +1123,21 @@ async function handleAgent(req: Request, env: Env, ctx: ExecutionContext, path: 
       tasks: tasks.results,
       commands: cmds.results,
       lock: (await kvGet(env, dk('lock', D))) || { on: false },
+      sched: (await kvGet(env, `sched:${D}`)) || { on: false },
       call: await openCall(env, ctx, D),
       device: dev,
       ver,
       now,
     });
+  }
+
+  // WebSocket for a child's device (see src/hub.ts); /agent/wait below is the fallback.
+  if (path === '/agent/ws') {
+    const h = hub(env);
+    if (!h) return bad('no websocket', 404);
+    if ((req.headers.get('upgrade') || '').toLowerCase() !== 'websocket') return bad('websocket?', 426);
+    await kvSet(env, dk('last_seen', D), now);
+    return h.fetch(new Request(`https://hub/ws?tag=d:${D}&ver=${await verOf(env, D)}`, req));
   }
 
   // Long-poll: hold until something for this computer changes (or WAIT_MAX_S), then the agent runs /agent/sync.
@@ -794,28 +1154,55 @@ async function handleAgent(req: Request, env: Env, ctx: ExecutionContext, path: 
     return json({ ver: v, changed: v !== known });
   }
 
+  // A child's iPhone registers its Apple push tokens (hex). sandbox: a debug build (Xcode) uses APNs sandbox.
+  if (path === '/agent/push' && req.method === 'POST') {
+    const body: any = await req.json().catch(() => ({}));
+    const hex = (v: unknown) => (typeof v === 'string' && /^[0-9a-f]{32,200}$/.test(v) ? v : undefined);
+    const old = (await kvGet<Apns>(env, `apns:${D}`)) || {};
+    const t: Apns = { alert: hex(body.alert) ?? old.alert, voip: hex(body.voip) ?? old.voip, sandbox: !!body.sandbox, at: now };
+    await kvSet(env, `apns:${D}`, t);
+    return json({ ok: true, apns: apnsReady(env) });
+  }
+
   if (path === '/agent/ice') return json({ iceServers: await iceServers(env) });
   if (path === '/agent/call' && req.method === 'POST') {
     const body: any = await req.json().catch(() => ({}));
     if (!sdpOk(body.offer)) return bad('offer?');
     if (await openCall(env, ctx, D)) return bad('Đang có cuộc gọi khác', 409);
+    const target = body.to === 'bo' || body.to === 'me' ? body.to : null;   // 'both' / missing: both parents
+    const to = targets(target);
     const id = randomId(9);
-    await env.DB.prepare("INSERT INTO calls(id,dir,caller,state,offer,created_at,k_seen,device) VALUES(?,'up','con','ringing',?,?,?,?)")
-      .bind(id, body.offer, now, now, D)
+    await env.DB.prepare("INSERT INTO calls(id,dir,caller,state,offer,created_at,k_seen,device,target) VALUES(?,'up','con','ringing',?,?,?,?,?)")
+      .bind(id, body.offer, now, now, D, target)
       .run();
-    ctx.waitUntil(notifyParent(env, `📞 ${dev.name} đang gọi`, 'Mở app để nghe máy'));
-    return json({ ok: true, id });
+    if (body.video === true) await kvSet(env, `cvid:${id}`, 1);
+    if (body.trickle === true) await kvSet(env, `ctr:${id}`, 1);
+    const T = target ? ` ${WHO_NAME[target]}` : '';
+    ctx.waitUntil(notifyParent(env, `📞 ${dev.name} đang gọi${T}`, 'Mở app để nghe máy',
+      { id, caller: 'con', name: dev.name, device: D, auto: 0, to: target || 'both' }, to));
+    return json({ ok: true, id, target: target || 'both', reach: await reach(env, to, now) });
   }
-  const ac = path.match(/^\/agent\/call\/([\w-]+)(\/answer|\/end)?$/);
+  const ac = path.match(/^\/agent\/call\/([\w-]+)(\/answer|\/end|\/sdp)?$/);
   if (ac) {
     await sweepCalls(env, ctx);
     const c = await getCall(env, ac[1]);
     if (!c || c.device !== D) return bad('no call', 404);
     if (!ac[2] && req.method === 'GET') {
       if (c.state !== 'ended') await env.DB.prepare('UPDATE calls SET k_seen=? WHERE id=?').bind(now, c.id).run();
-      return json({ ...c, offer: c.dir === 'down' ? c.offer : undefined, answer: c.dir === 'up' ? c.answer : undefined });
+      return json({ ...c, offer: c.dir === 'down' ? c.offer : undefined, answer: c.dir === 'up' ? c.answer : undefined, video: await isVideo(env, c), trickle: await isTrickle(env, c) });
     }
     const body: any = await req.json().catch(() => ({}));
+    // Trickle ICE (see isTrickle): the child's offer, or its answer to a parent's call, again with more candidates.
+    // The parents' apps hear of it at once (they are waiting to connect).
+    if (ac[2] === '/sdp' && req.method === 'POST') {
+      if (!sdpOk(body.sdp)) return bad('sdp?');
+      const q = c.dir === 'up' ? "UPDATE calls SET offer=? WHERE id=? AND state!='ended'"
+        : "UPDATE calls SET answer=? WHERE id=? AND state='active' AND answerer='con'";
+      const r = await env.DB.prepare(q).bind(body.sdp, c.id).run();
+      if (!r.meta.changes) return bad('Cuộc gọi đã kết thúc', 409);
+      await bumpParents(env);
+      return json({ ok: true });
+    }
     if (ac[2] === '/answer' && req.method === 'POST') {
       if (!sdpOk(body.answer)) return bad('answer?');
       const r = await env.DB.prepare(
@@ -824,9 +1211,11 @@ async function handleAgent(req: Request, env: Env, ctx: ExecutionContext, path: 
         .bind(body.answer, now, now, now, c.id)
         .run();
       if (!r.meta.changes) return bad('Cuộc gọi đã kết thúc', 409);
+      await bumpParents(env);
       return json({ ok: true });
     }
     if (ac[2] === '/end' && req.method === 'POST') {
+      await setVia(env, c.id, body.via);
       let reason = 'hangup';
       if (c.state === 'ringing') reason = c.dir === 'up' ? 'cancelled' : ['locked', 'nologin'].includes(body.reason) ? body.reason : 'declined';
       if (c.state !== 'ended') await endCall(env, ctx, c, reason, 'con');

@@ -17,6 +17,15 @@ database_id = "<D1 database id>"
 binding = "KV"
 id = "<KV namespace id>"
 
+# WebSocket wake-ups (src/hub.ts). Without these lines the devices simply long-poll as before.
+[[durable_objects.bindings]]
+name = "HUB"
+class_name = "Hub"
+
+[[migrations]]
+tag = "hub-v1"
+new_sqlite_classes = ["Hub"]
+
 [triggers]
 crons = ["*/5 * * * *"]
 
@@ -26,3 +35,4 @@ TZ_OFFSET_MIN = "420"          # Vietnam (UTC+7)
 # Secrets (npx wrangler secret bulk < secrets.json, made by: node gen-secrets.mjs --json):
 #   AGENT_TOKEN (optional), SETUP_CODE, SESSION_KEY, VAPID_PUBLIC, VAPID_PRIVATE_JWK, VAPID_SUBJECT
 # Optional: TURN_SECRET (+ TURN_HOST above) or TURN_KEY_ID + TURN_KEY_TOKEN (Cloudflare Realtime TURN)
+# Optional, for a child's iPhone (agent-mobile): APNS_KEY (.p8 contents), APNS_KEY_ID, APNS_TEAM_ID, APNS_TOPIC (bundle id)

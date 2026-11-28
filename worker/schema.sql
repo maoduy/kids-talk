@@ -41,7 +41,7 @@ CREATE TABLE IF NOT EXISTS passkeys (
   who TEXT NOT NULL DEFAULT 'bo',  -- 'bo' | 'me': whose phone this passkey is
   created_at INTEGER NOT NULL
 );
-CREATE TABLE IF NOT EXISTS push_subs (endpoint TEXT PRIMARY KEY, created_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS push_subs (endpoint TEXT PRIMARY KEY, created_at INTEGER NOT NULL, who TEXT);  -- who: 'bo' | 'me'
 -- Live voice calls (WebRTC). Signalling only: SDP with all ICE candidates, polled by both sides.
 CREATE TABLE IF NOT EXISTS calls (
   id TEXT PRIMARY KEY,
@@ -59,7 +59,9 @@ CREATE TABLE IF NOT EXISTS calls (
   p_seen INTEGER,                  -- last poll from the parent side (active calls)
   k_seen INTEGER,                  -- last poll from the child's laptop
   auto INTEGER NOT NULL DEFAULT 0, -- 1: the laptop answers by itself (logged in or not)
-  device TEXT NOT NULL DEFAULT 'kid1'
+  device TEXT NOT NULL DEFAULT 'kid1',
+  target TEXT,                     -- dir 'up': which parent the child calls, 'bo' | 'me'; NULL = both
+  via TEXT                         -- 'direct' | 'turn': how the call went (sizing the TURN server)
 );
 -- Children's computers. token_hash = sha-256 hex of that agent's bearer token (the first computer uses AGENT_TOKEN: NULL).
 CREATE TABLE IF NOT EXISTS devices (id TEXT PRIMARY KEY, name TEXT NOT NULL, token_hash TEXT, created_at INTEGER NOT NULL);

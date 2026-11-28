@@ -1,0 +1,20 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
+    <!-- Screen time: the child (or a parent) allows "Usage access" once in Settings. -->
+    <uses-permission android:name="android.permission.PACKAGE_USAGE_STATS" tools:ignore="ProtectedPermissions" />
+    <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
+    <application>
+        <!-- Device admin: only "force lock" (lockNow). Also stops the child from uninstalling the app
+             without first turning the admin off in Settings. -->
+        <receiver
+            android:name="app.kidstalk.kt_device.KtAdminReceiver"
+            android:exported="true"
+            android:label="Gọi điện - Nhắn tin con"
+            android:permission="android.permission.BIND_DEVICE_ADMIN">
+            <meta-data android:name="android.app.device_admin" android:resource="@xml/kt_device_admin" />
+            <intent-filter>
+                <action android:name="android.app.action.DEVICE_ADMIN_ENABLED" />
+            </intent-filter>
+        </receiver>
+    </application>
+</manifest>

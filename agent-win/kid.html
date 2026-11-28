@@ -46,13 +46,14 @@ button.pri{border:0;border-radius:10px;padding:9px 14px;background:var(--pri);co
 .mute2{opacity:.7;font-size:13px}
 .m audio{display:block;width:240px;max-width:100%;height:40px;margin:2px 0}
 .m .tr{font-style:italic}
+.calls{display:flex;gap:6px;margin-left:8px}
 .call{border:0;border-radius:10px;padding:6px 12px;background:#1a7f37;color:#fff;font-size:14px;cursor:pointer}
 #net{margin-left:auto}
 </style>
 </head>
 <body>
 <section>
-  <h2>💬 Gọi điện - Nhắn tin con <span id="net"></span><button id="btnCall" class="call" title="Gọi cho bố mẹ">📞 Gọi bố mẹ</button></h2>
+  <h2>💬 Gọi điện - Nhắn tin con <span id="net"></span><span class="calls"><button class="call" data-to="me" title="Gọi cho Mẹ">📞 Mẹ</button><button class="call" data-to="bo" title="Gọi cho Bố">📞 Bố</button><button class="call" data-to="both" title="Gọi cả Bố và Mẹ">📞 Cả hai</button></span></h2>
   <div id="rep" hidden><div>🔁 <span id="repWho">Bố</span> đang nhắc lặp lại: <b id="repBody"></b> <span id="repN" class="mute2"></span></div><button id="btnRepStop">⏸ Dừng phát</button></div>
   <div id="msgs"></div>
   <div class="quick">
@@ -145,7 +146,7 @@ document.addEventListener('change', (e) => {
   const c = e.target.closest('input[type=checkbox][data-id]');
   if (c) call('/api/task/done', { id: c.dataset.id, done: c.checked });
 });
-$('btnCall').onclick = () => window.open('/call?out=1', 'bocall', 'popup,width=440,height=620');
+for (const b of document.querySelectorAll('[data-to]')) b.onclick = () => window.open('/call?out=1&to=' + b.dataset.to, 'bocall', 'popup,width=440,height=620');
 $('btnRepStop').onclick = () => call('/api/repeat/stop', {});
 window.addEventListener('focus', markRead);
 document.addEventListener('visibilitychange', markRead);

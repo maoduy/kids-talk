@@ -8,9 +8,11 @@ Two processes, one file:
                       Edge windows for calls, which app is in front, screenshots. It long-polls the service.
 If the child kills the helper, the service starts it again (schtasks /run).
 """
+import base64
 import ctypes
 import ctypes.wintypes as W
 import datetime as dt
+import hashlib
 import http.server
 import json
 import math
@@ -19,6 +21,8 @@ import queue
 import random
 import re
 import secrets
+import socket
+import ssl
 import struct
 import subprocess
 import sys
@@ -30,7 +34,7 @@ import urllib.parse
 import urllib.request
 import wave
 
-VERSION = 'w4'
+VERSION = 'w7'
 APP = os.path.dirname(os.path.abspath(__file__))
 DATA = os.environ.get('KT_DATA', r'C:\ProgramData\KidsTalk')
 AUDIO = os.path.join(DATA, 'audio')          # readable by the child (helper plays these)
@@ -46,8 +50,8 @@ PORT = int(CONF.get('port', 8765))
 VOICE = CONF.get('voice', os.path.join(DATA, 'voices', 'vi_VN-vais1000-medium.onnx'))
 EDGE = CONF.get('edge', r'C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe')
 HELPER_TASK = 'KidsTalk Helper'
-SYNC_EVERY = 60     # full sync for the status; changes arrive through the long-poll (/agent/wait)
-WAIT_S = 25
+SYNC_EVERY = 1800   # safety sync: changes arrive at once (WebSocket / long-poll); a parent looking asks for a fresh status
+WAIT_S = 55         # the relay holds the long-poll up to 55 s
 SAMPLE_EVERY = 10
 IDLE_AWAY = 120
 RING_MAX = 58
@@ -379,6 +383,187 @@ def play_main(paths):
         unloud(saved)
 
 
+# ---------------------------------------------------------------- relay wake-ups: WebSocket, long-poll fallback
+class Waiter:
+    """Calls on_ver(ver) when the relay's version for us moves (then the caller syncs).
+
+    WebSocket first (GET <base>/ws: one quiet connection, the relay pushes at once). Long-poll (<base>/wait)
+    by itself where WebSocket does not work: the relay answers 404 (no WebSocket there), the network blocks it
+    (but a long-poll gets through), or the connection keeps dropping (3 times in 5 min). WebSocket is tried
+    again later (15 min, then longer). Both carry the same version, so a switch never misses a change.
+    mode 'auto' (default), 'ws' (never long-poll) or 'poll' (never WebSocket). Standard library only."""
+    PING_S, DEAD_S, HELLO_S = 30, 70, 10
+
+    def __init__(self, url, base, headers, on_ver, log, mode='auto', wait_s=55, on_auth=None):
+        self.url, self.base, self.headers, self.on_ver, self.log = url.rstrip('/'), base, headers, on_ver, log
+        self.mode = mode if mode in ('auto', 'ws', 'poll') else 'auto'
+        self.wait_s, self.on_auth, self.ver, self.via = wait_s, on_auth, 0, ''
+
+    def _seen(self, ver, via):
+        self.via = via
+        if isinstance(ver, (int, float)) and ver != self.ver:
+            self.ver = ver
+            self.on_ver(ver)
+
+    def _auth(self):
+        if self.on_auth:
+            self.on_auth()
+        time.sleep(60)
+
+    def run(self):
+        until, gap, back, drops = 0.0, 900, 2, []
+        while True:
+            if self.mode != 'poll' and time.time() >= until:
+                t0 = time.time()
+                r = self._ws()
+                if r == 'auth':
+                    self._auth()
+                    continue
+                if r == 'hello':   # worked, then closed: reconnect soon unless it keeps dropping
+                    gap, back = 900, 2
+                    drops = [t for t in drops if time.time() - t < 300] + ([time.time()] if time.time() - t0 < 120 else [])
+                    if len(drops) >= 3 and self.mode == 'auto':
+                        self.log('WebSocket keeps dropping: long-poll for 30 min')
+                        until, drops = time.time() + 1800, []
+                    else:
+                        time.sleep(1 + random.random() * 4)
+                    continue
+                if r == 'nows' and self.mode == 'auto':
+                    until = time.time() + 6 * 3600
+                    continue
+                # No WebSocket: the network, or only WebSocket? A long-poll that works means it is blocked here.
+                if self.mode == 'auto' and self._poll():
+                    self.log(f'WebSocket does not work here: long-poll, trying again in {gap // 60} min')
+                    until, gap = time.time() + gap, min(gap * 2, 3600)
+                else:
+                    time.sleep(back + random.random() * 2)
+                    back = min(back * 2, 60)
+                continue
+            if self._poll():
+                back = 2
+            else:
+                time.sleep(back + random.random() * 2)   # spread reconnects after a relay restart
+                back = min(back * 2, 60)
+
+    def _poll(self):
+        """One long-poll round; True if the relay answered."""
+        req = urllib.request.Request(f'{self.url}{self.base}/wait?ver={self.ver}&t={self.wait_s}', headers=self.headers)
+        try:
+            with urllib.request.urlopen(req, timeout=self.wait_s + 15) as r:
+                self._seen(json.loads(r.read()).get('ver') or 0, 'poll')
+            return True
+        except urllib.error.HTTPError as e:
+            if e.code == 401:
+                self._auth()
+            self.log('wait failed', e.code)
+        except Exception as e:  # noqa: BLE001
+            self.log('wait failed', repr(e))
+        return False
+
+    def _ws(self):
+        """One WebSocket session: 'hello' (was connected), 'nows' (the relay has none), 'auth', 'fail'."""
+        u = urllib.parse.urlsplit(self.url + self.base + '/ws')
+        tls = u.scheme == 'https'
+        hello, s = False, None
+        try:
+            s = socket.create_connection((u.hostname, u.port or (443 if tls else 80)), timeout=self.HELLO_S)
+            if tls:
+                s = ssl.create_default_context().wrap_socket(s, server_hostname=u.hostname)
+            key = base64.b64encode(os.urandom(16)).decode()
+            extra = ''.join(f'{k}: {v}\r\n' for k, v in self.headers.items())
+            s.sendall((f'GET {u.path} HTTP/1.1\r\nHost: {u.netloc}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n'
+                       f'Sec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n{extra}\r\n').encode())
+            buf = b''
+            while b'\r\n\r\n' not in buf:
+                c = s.recv(4096)
+                if not c or len(buf) > 65536:
+                    raise ConnectionError('handshake')
+                buf += c
+            head, buf = buf.split(b'\r\n\r\n', 1)
+            code = int(head.split(b' ', 2)[1])
+            if code == 401:
+                return 'auth'
+            if code == 404:
+                return 'nows'
+            want = base64.b64encode(hashlib.sha1((key + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11').encode()).digest())
+            if code != 101 or want not in head:
+                raise ConnectionError(f'handshake {code}')
+            s.settimeout(1)
+            t0 = last_rx = last_ping = time.time()
+            while True:
+                while True:
+                    f = self._frame(buf)
+                    if not f:
+                        break
+                    op, data, buf = f
+                    last_rx = time.time()
+                    if op == 8:
+                        raise ConnectionError('closed by the relay')
+                    if op == 9:
+                        self._send(s, 10, data)
+                    elif op == 1 and data != b'pong':
+                        j = json.loads(data)
+                        if j.get('t') == 'hello':
+                            if not hello:
+                                self.log('WebSocket connected')
+                            hello = True
+                        if 'ver' in j:
+                            self._seen(j['ver'], 'ws')
+                now = time.time()
+                if not hello and now - t0 > self.HELLO_S:
+                    raise ConnectionError('no hello')
+                if now - last_rx > self.DEAD_S:
+                    raise ConnectionError('no pong: dead connection')
+                if now - last_ping >= self.PING_S:
+                    self._send(s, 1, b'ping')
+                    last_ping = now
+                try:
+                    c = s.recv(65536)
+                except (socket.timeout, TimeoutError):
+                    continue
+                if not c:
+                    raise ConnectionError('closed')
+                buf += c
+        except Exception as e:  # noqa: BLE001
+            self.log('WebSocket', repr(e))
+            return 'hello' if hello else 'fail'
+        finally:
+            if s:
+                try:
+                    s.close()
+                except OSError:
+                    pass
+
+    @staticmethod
+    def _frame(b):
+        if len(b) < 2:
+            return None
+        op, n, i = b[0] & 15, b[1] & 127, 2
+        if n == 126:
+            if len(b) < 4:
+                return None
+            n, i = struct.unpack('>H', b[2:4])[0], 4
+        elif n == 127:
+            if len(b) < 10:
+                return None
+            n, i = struct.unpack('>Q', b[2:10])[0], 10
+        m = None
+        if b[1] & 128:
+            m, i = b[i:i + 4], i + 4
+        if len(b) < i + n:
+            return None
+        data = b[i:i + n]
+        if m:
+            data = bytes(c ^ m[k % 4] for k, c in enumerate(data))
+        return op, data, b[i + n:]
+
+    @staticmethod
+    def _send(s, op, data):
+        m, n = os.urandom(4), len(data)
+        head = bytes([0x80 | op]) + (bytes([0x80 | n]) if n < 126 else bytes([0xFE]) + struct.pack('>H', n))
+        s.sendall(head + m + bytes(c ^ m[k % 4] for k, c in enumerate(data)))
+
+
 def service_main():
     import sqlite3
     os.makedirs(os.path.join(DATA, 'logs'), exist_ok=True)
@@ -528,35 +713,114 @@ def service_main():
                 ok = wts.WTSDisconnectSession(None, sid, False)
                 log('session', sid, 'disconnected' if ok else f'disconnect failed {ctypes.GetLastError()}')
 
-    def reconcile_lock(L=None):
+    # ---------------------------------------------------------------- allowed hours ("giờ dùng máy")
+    # The schedule from the relay: {on, days: {"0".."6" (0 = Sunday): [["07:00", "21:00"], …]}, extra_until, by}.
+    # Outside the allowed hours the PC locks itself, by its own clock (so also offline). "Cho thêm giờ"
+    # (extra_until) allows it until then whatever the schedule. A manual lock from a parent comes first.
+    def _mins(s):
+        h, m = s.split(':')
+        return int(h) * 60 + int(m)
+
+
+    def sched_state(S, t=None):
+        """(locked, open_at_ms): locked by the schedule now, and when it opens again (None: not within a week)."""
+        if not S or not S.get('on'):
+            return False, None
+        t = t or now_ms()
+        if S.get('extra_until') and t < S['extra_until']:
+            return False, None
+        lt = time.localtime(t / 1000)
+        day, cur = (lt.tm_wday + 1) % 7, lt.tm_hour * 60 + lt.tm_min
+        days = S.get('days') or {}
+        if any(_mins(a) <= cur < _mins(b) for a, b in days.get(str(day)) or []):
+            return False, None
+        midnight = t - ((cur * 60 + lt.tm_sec) * 1000 + t % 1000)
+        for k in range(8):
+            for a, _ in sorted(days.get(str((day + k) % 7)) or []):
+                at = midnight + k * 86400_000 + _mins(a) * 60_000
+                if at > t:
+                    return True, at
+        return True, None
+
+
+    def lock_target():
+        """What the lock should be now: (want, until, why 'manual'|'sched', by, msg)."""
+        L = meta('lock_want', {}) or {}
+        if lock_wanted(L):
+            return True, L.get('until'), 'manual', L.get('by'), L.get('msg') or ''
+        S = meta('sched', {}) or {}
+        locked, at = sched_state(S)
+        if locked:
+            return True, at, 'sched', S.get('by'), ''
+        return False, None, None, None, ''
+
+
+    def lock_texts(want, until, why, by):
+        """(notification title, body, chat note) for a lock that starts now."""
+        name = PARENT.get(by, 'Bố')
+        if why == 'sched':
+            u = f'đến {hhmm(until)}' if until else 'đến khi bố mẹ cho thêm giờ'
+            return '🔒 Hết giờ dùng máy', f'Máy khóa {u}.', f'🔒 Hết giờ dùng máy, máy khóa {u}'
+        u = f'đến {hhmm(until)}' if until else f'đến khi {name.lower()} mở'
+        return f'🔒 {name} đã khóa máy', u, f'🔒 Máy của con đã khóa {u}'
+
+
+    def unlock_note(prev_why):
+        if prev_why == 'sched':
+            S = meta('sched', {}) or {}
+            if S.get('extra_until') and now_ms() < S['extra_until']:
+                return f"🔓 {PARENT.get(S.get('extra_by'), 'Bố')} cho thêm giờ đến {hhmm(S['extra_until'])}"
+            return '🔓 Đến giờ dùng máy, máy đã mở'
+        L = meta('lock_want', {}) or {}
+        return '🔓 Hết giờ khóa, máy đã mở' if L.get('on') and L.get('until') else '🔓 Máy của con đã mở khóa'
+
+
+    # A parent's call while locked: the lock steps aside (quietly) so he can log in or unlock and answer;
+    # it comes back as soon as the call is over. PASS = {'id': call id}.
+    PASS = {}
+
+    def reconcile_lock(L=None, S=None):
+        """Make the PC match the wanted lock (manual lock or outside the allowed hours), from the last state seen."""
         with LOCKMX:
             if L is not None:
                 set_meta('lock_want', L)
-            L = meta('lock_want', {}) or {}
-            want, applied = lock_wanted(L), meta('lock_applied', False)
+            if S is not None:
+                set_meta('sched', S)
+            want, until, why, by, msg = lock_target()
+            if PASS.get('id'):
+                want = False   # a parent's call: step aside until it is over
+            applied = meta('lock_applied', False)
             if want and not applied:
                 if not set_account(False):
                     return
                 set_meta('lock_applied', True)
-                name = PARENT.get(L.get('by'), 'Bố')
-                until = f'đến {hhmm(L["until"])}' if L.get('until') else f'đến khi {name.lower()} mở'
-                log('locked', until)
+                set_meta('lock_why', why)
+                quiet = meta('lock_quiet', False)   # locking again after a call
+                set_meta('lock_quiet', False)
+                title, body, note = lock_texts(want, until, why, by)
+                log('locked', why, until, 'after call' if quiet else '')
                 stop_repeat('locked')
-                if helper_alive():
-                    to_helper(kind='notify', title=f'🔒 {name} đã khóa máy', body=(L.get('msg') or 'Máy khóa') + f' — {until}.',
-                              buttons=[])
+                if helper_alive() and not quiet:
+                    to_helper(kind='notify', title=title, body=f'{msg} — {body}' if msg else body, buttons=[])
                     to_helper(kind='play', paths=[chime()])
                     time.sleep(4)
                 kick()
-                enqueue({'op': 'msg', 'sender': 'he', 'text': f'🔒 Máy của con đã khóa {until}'})
+                if not quiet:
+                    enqueue({'op': 'msg', 'sender': 'he', 'text': note})
             elif not want and applied:
                 if not set_account(True):
                     return
                 set_meta('lock_applied', False)
-                expired = L.get('on') and L.get('until')
-                log('unlocked', 'time up' if expired else 'by parent')
-                enqueue({'op': 'msg', 'sender': 'he',
-                         'text': '🔓 Hết giờ khóa, máy đã mở' if expired else '🔓 Máy của con đã mở khóa'})
+                if PASS.get('id'):
+                    set_meta('lock_quiet', True)
+                    log('lock steps aside for a call', PASS['id'])
+                    return
+                note = unlock_note(meta('lock_why', 'manual'))
+                log('unlocked', note)
+                enqueue({'op': 'msg', 'sender': 'he', 'text': note})
+            elif not want and not applied and not PASS.get('id') and meta('lock_quiet', False):
+                set_meta('lock_quiet', False)   # the lock ended during the call: nothing to put back
+                enqueue({'op': 'msg', 'sender': 'he', 'text': unlock_note(meta('lock_why', 'manual'))})
             elif want and applied and any(st == 0 for _, st in kid_sessions()):
                 kick()   # he got back in somehow (or the disconnect failed): out again
 
@@ -725,11 +989,24 @@ def service_main():
         }.get(reason, f'Dừng phát lặp lại (đã phát {n} lần)')
         enqueue({'op': 'msg', 'text': note, 'sender': 'he'})
 
+    LOGON_SAID = set()   # message ids already read aloud at the login screen
+
     def announcer():
         while True:
             kind, text, msg_id, audio, repeat, sender = SAY.get()
             name = PARENT.get(sender, 'Bố')
             try:
+                if kind == 'logon':
+                    clip = voice_file(audio) if audio else None
+                    speech = clip or tts(f'{name} nhắn: ' + (text or f'{name.lower()} gửi tin nhắn thoại'), 'say-logon.wav')
+                    log('message read at the login screen', msg_id)
+                    for i in range(3 if repeat else 1):
+                        if i:
+                            time.sleep(10)
+                        if helper_alive():
+                            break   # he logged in meanwhile
+                        sys_play([chime(), speech])
+                    continue
                 if not helper_alive():
                     continue
                 if kind in ('msg', 'quiet'):
@@ -811,12 +1088,12 @@ def service_main():
 
     def ringer(c):
         cid, name = c['id'], PARENT.get(c.get('caller'), 'Bố')
-        locked = meta('lock_applied', False)
+        # Locked: the lock steps aside (his account is enabled) so he can log in and answer; back after the call.
         # Edge refuses to run as SYSTEM (exit 1002), so auto-answer needs his session: at the login screen
         # an auto call rings like a normal one.
-        if locked:
-            relay('POST', f'/agent/call/{cid}/end', {'reason': 'locked'})
-            return
+        if meta('lock_applied', False) or lock_target()[0]:
+            PASS['id'] = cid
+            reconcile_lock()
         if not helper_alive():
             return ring_logon(cid, name)
         CALL.clear()
@@ -835,6 +1112,10 @@ def service_main():
         to_helper(kind='ring', id=cid, name=name, url=f'{BASE}/call?id={urllib.parse.quote(cid)}', ring=ring(), max=RING_MAX)
 
     def on_call_sync(c):
+        if PASS.get('id') and (not c or c['id'] != PASS['id']):
+            log('call pass over', PASS['id'])
+            PASS.clear()
+            reconcile_lock()   # the call is over: lock again if it should be
         if c and c.get('dir') == 'down' and c.get('state') == 'ringing' and c['id'] not in RANG:
             RANG.add(c['id'])
             threading.Thread(target=ringer, args=(c,), daemon=True).start()
@@ -842,12 +1123,37 @@ def service_main():
         if cur and (not c or c['id'] != cur) and time.time() - CALL.get('at', 0) > 8:
             call_end_local(cur)
 
+    def ice_with_ips(servers):
+        """Add each TURN/STUN url again with the server's IP address: the call window must not depend on DNS (a laptop
+        just woken or a flaky Wi-Fi fails to resolve the name, and the call gets no path at all). The last IP that
+        resolved is remembered for when DNS fails. turns: (TLS) keeps only its name, it needs it for the certificate."""
+        import socket
+        ips = meta('turn_ips', {}) or {}
+        out = []
+        for s in servers or []:
+            urls = list(s.get('urls') or [])
+            extra = []
+            for u in urls:
+                m = re.match(r'^(turn|stun):([A-Za-z0-9.-]+[A-Za-z])(:\d+)?(\?.*)?$', u)
+                if not m:
+                    continue
+                host = m.group(2)
+                try:
+                    ips[host] = socket.getaddrinfo(host, None, socket.AF_INET)[0][4][0]
+                except OSError:
+                    pass
+                if ips.get(host):
+                    extra.append(f'{m.group(1)}:{ips[host]}{m.group(3) or ""}{m.group(4) or ""}')
+            out.append(dict(s, urls=urls + [x for x in extra if x not in urls]))
+        set_meta('turn_ips', ips)
+        return out
+
     def call_ui(path, b):
         if path == '/api/call/ice':
             st, j = relay('GET', '/agent/ice')
             if st != 200:
                 return st, j
-            return 200, {'iceServers': j.get('iceServers') or [], 'gain': CALL_GAIN, 'relay': False}
+            return 200, {'iceServers': ice_with_ips(j.get('iceServers')), 'gain': CALL_GAIN, 'relay': False}
         if path.startswith('/api/call/info'):
             cid = urllib.parse.parse_qs(urllib.parse.urlparse(path).query).get('id', [''])[0]
             if not re.fullmatch(r'[\w-]{4,40}', cid):
@@ -857,9 +1163,11 @@ def service_main():
                 call_end_local(cid)
             return st, open_call(j)
         if path == '/api/call/start':
-            if meta('lock_applied', False):
+            if meta('lock_applied', False) and not PASS.get('id'):
                 return 409, {'error': 'Máy đang khóa'}
-            st, j = relay('POST', '/agent/call', {'offer': enc_text(b.get('offer'))})
+            st, j = relay('POST', '/agent/call', {'offer': enc_text(b.get('offer')),
+                                               'to': b.get('to') if b.get('to') in ('bo', 'me') else 'both',
+                                               'trickle': b.get('trickle') is True})
             if st == 200:
                 CALL.clear()
                 CALL.update(id=j['id'], state='ringing', at=time.time(), dir='up')
@@ -874,8 +1182,10 @@ def service_main():
                 CALL['state'] = 'active'
                 to_helper(kind='ring_stop', id=cid)
             return st, j
+        if path == '/api/call/sdp':   # trickle ICE: our SDP again with more candidates
+            return relay('POST', f'/agent/call/{cid}/sdp', {'sdp': enc_text(b.get('sdp'))})
         if path == '/api/call/end':
-            st, j = relay('POST', f'/agent/call/{cid}/end', {})
+            st, j = relay('POST', f'/agent/call/{cid}/end', {'via': b.get('via')})
             call_end_local(cid)
             return st, j
         return 404, {'error': 'not found'}
@@ -961,18 +1271,46 @@ def service_main():
     # ------------------------------------------------------------ sync
     DONE_CMDS = set()
 
-    def sync_once():
+    # The status goes up only when it changed (idle seconds aside) or when the relay woke us (a parent looking asks
+    # for a fresh one: relay sreq). An idle computer then writes nothing on the relay between syncs.
+    LAST_STATUS = {'s': None}
+
+
+    def status_body(status, force):
+        plain = json.dumps({k: v for k, v in status.items() if k != 'idle_s'}, sort_keys=True, ensure_ascii=False)
+        if not force and plain == LAST_STATUS['s']:
+            return None, None
+        return seal_status(status), plain
+
+
+    def next_due_in():
+        """Seconds until the next task reminder (the sync that follows it says it), or None."""
+        now, best = now_ms(), None
+        for r in q('SELECT data FROM tasks'):
+            t = json.loads(r['data'])
+            due = t.get('due_at')
+            if due and not t.get('done_at') and due > now and (best is None or due < best):
+                best = due
+        return None if best is None else (best - now) / 1000 + 2
+
+    def sync_once(force=True):
         upload_voices()
         ops = [seal_op(json.loads(r['op'])) for r in q('SELECT op FROM outbox ORDER BY at LIMIT 100')]
         apps, total, recent = summary()
-        L = meta('lock_want', {}) or {}
+        want, until, why, _, _ = lock_target()
         status = dict(cur_status(), today=apps, screen_s=total, recent=recent, agent=VERSION,
-                      lock={'on': bool(meta('lock_applied', False)), 'until': L.get('until')})
+                      lock={'on': bool(meta('lock_applied', False)), 'until': until if want else None, 'why': why,
+                            'pass': bool(PASS.get('id'))})
         msg_since = meta('msg_since', 0)
-        st, res = relay('POST', '/agent/sync', {'outbox': ops, 'status': seal_status(status), 'msg_since': msg_since},
-                        timeout=20)
+        sealed, plain = status_body(status, force)
+        body = {'outbox': ops, 'msg_since': msg_since}
+        if sealed:
+            body['status'] = sealed
+        st, res = relay('POST', '/agent/sync', body, timeout=20)
         if st != 200:
             raise RuntimeError(f'sync http {st} {res}')
+        if plain:
+            LAST_STATUS['s'] = plain
         set_meta('last_ok', time.time())
         res['messages'] = [open_message(m) for m in res.get('messages', [])]
         res['tasks'] = [open_task(t) for t in res.get('tasks', [])]
@@ -981,7 +1319,7 @@ def service_main():
         for cid in res.get('applied', []):
             q('DELETE FROM outbox WHERE cid=?', cid)
         if 'lock' in res:
-            reconcile_lock(res['lock'] or {})
+            reconcile_lock(res['lock'] or {}, res.get('sched'))
         if 'call' in res:
             on_call_sync(res['call'])
         present = helper_alive()
@@ -996,7 +1334,22 @@ def service_main():
             if m['sender'] in PARENT and not m['delivered_at']:
                 fresh.append(m)
         if fresh and not present:
-            msg_since = min(m['id'] for m in fresh) - 1   # keep them for when he logs in
+            # Nobody logged in: read the "Đọc to" messages aloud at the login screen (like a call rings there) and
+            # count them as delivered; a quiet message (and anything after it) waits until he logs in.
+            fresh.sort(key=lambda m: m['id'])
+            loud = []
+            for m in fresh:
+                if not m['speak']:
+                    break
+                loud.append(m)
+            for m in loud:
+                if m['id'] not in LOGON_SAID:
+                    LOGON_SAID.add(m['id'])
+                    SAY.put(('logon', m['body'], m['id'], m.get('audio'), bool(m.get('repeat_play')), m['sender']))
+            if loud:
+                enqueue({'op': 'delivered', 'upto': loud[-1]['id']})
+            if len(loud) < len(fresh):
+                msg_since = fresh[len(loud)]['id'] - 1   # keep the rest for when he logs in
         elif fresh:
             for m in fresh[-3:]:
                 SAY.put(('msg' if m['speak'] else 'quiet', m['body'], m['id'], m.get('audio'), bool(m.get('repeat_play')),
@@ -1019,37 +1372,28 @@ def service_main():
                 DONE_CMDS.add(c['id'])
                 threading.Thread(target=take_shot, args=(c['id'],), daemon=True).start()
 
-    VER = {'v': 0}
 
     def syncer():
-        backoff = 4
+        backoff, woke = 4, True
         while True:
             WAKE.clear()
             try:
-                sync_once()
+                sync_once(force=woke)
                 backoff, pause = 4, SYNC_EVERY
+                due = next_due_in()
+                if due is not None:
+                    pause = max(5, min(pause, due))   # the reminder is said by the sync after it is due
             except Exception as e:  # noqa: BLE001
                 log('sync failed', repr(e))
                 backoff = pause = min(backoff * 2, 60)
-            WAKE.wait(pause)
+            woke = WAKE.wait(pause)
 
-    # Long-poll: the relay holds this request until something for this computer changes (max WAIT_S),
-    # then a full sync fetches it. A dead connection is noticed within WAIT_S + a few seconds.
+    # Wakes the syncer when something for this computer changes (WebSocket, or long-poll; see Waiter).
     def waiter():
-        backoff = 2
-        while True:
-            try:
-                st, res = relay('GET', f"/agent/wait?ver={VER['v']}&t={WAIT_S}", timeout=WAIT_S + 15)
-                if st != 200:
-                    raise RuntimeError(f'wait http {st} {res}')
-                backoff = 2
-                if res.get('changed'):
-                    VER['v'] = res.get('ver') or 0
-                    WAKE.set()
-            except Exception as e:  # noqa: BLE001
-                log('wait failed', repr(e))
-                time.sleep(backoff + random.random() * 2)   # spread reconnects after a relay restart
-                backoff = min(backoff * 2, 60)
+        def on_ver(_v):
+            WAKE.set()
+        Waiter(URL, '/agent', {'Authorization': f'Bearer {TOKEN}', 'user-agent': 'kids-talk-win/' + VERSION},
+               on_ver, log, CONF.get('transport', 'auto'), WAIT_S).run()
 
     def helper_events():
         while True:
@@ -1518,9 +1862,9 @@ def helper_main():
             cid = a['id']
             calls[cid] = {'ringing': True}
             threading.Thread(target=AUD.hold, daemon=True).start()
+            threading.Thread(target=ring_loop, args=(cid, a['ring'], a.get('max', 58)), daemon=True).start()   # ring at once
             edge([f'--app={a["url"]}'])
             calls[cid]['note'] = popup(f'📞 {a["name"]} đang gọi', 'Bấm Nghe trên cửa sổ cuộc gọi', [], call_id=cid)
-            threading.Thread(target=ring_loop, args=(cid, a['ring'], a.get('max', 58)), daemon=True).start()
         elif k == 'ring_stop' and a['id'] in calls:
             calls[a['id']]['ringing'] = False
             winsound.PlaySound(None, 0)

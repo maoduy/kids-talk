@@ -1,0 +1,355 @@
+<!doctype html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="icon" href="/icon.png">
+<title>📞 Cuộc gọi</title>
+<style>
+html,body{margin:0;height:100%;background:#0d1b2a;color:#fff;font:16px/1.4 system-ui,"Ubuntu",sans-serif}
+body{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:14px;padding:24px;box-sizing:border-box}
+.icon{font-size:72px}
+.ringing .icon{animation:shake 1s infinite}
+@keyframes shake{0%,100%{transform:rotate(0)}20%{transform:rotate(-15deg)}40%{transform:rotate(15deg)}60%{transform:rotate(-10deg)}}
+#title{font-size:28px;font-weight:600;text-align:center}
+#sub{font-size:18px;opacity:.8;text-align:center;min-height:24px}
+.btns{display:flex;gap:36px;margin-top:40px}
+button{border:0;border-radius:50%;width:92px;height:92px;font-size:34px;color:#fff;cursor:pointer;position:relative}
+button span{position:absolute;top:100px;left:50%;transform:translateX(-50%);font-size:15px;white-space:nowrap}
+.green{background:#1a7f37}.red{background:#d1242f}.grey{background:#3d4b5c}.on{background:#fff;color:#0d1b2a}
+.hide{display:none}
+#rv{position:fixed;inset:0;width:100%;height:100%;object-fit:contain;background:#000;z-index:-1;display:none}
+body.video #rv{display:block}
+body.video .icon{display:none}
+body.video{justify-content:space-between;background:transparent}
+body.video #title,body.video #sub{text-shadow:0 1px 4px #000}
+#lv{position:fixed;right:12px;top:12px;width:min(32vw,200px);border-radius:10px;background:#000;transform:scaleX(-1);box-shadow:0 2px 10px #0008}
+</style>
+</head>
+<body>
+<div class="icon">📞</div>
+<div id="title">…</div>
+<div id="sub"></div>
+<div class="btns">
+  <button id="bAnswer" class="green hide">📞<span>Nghe</span></button>
+  <button id="bAnswerCam" class="green hide">📹<span>Nghe có hình</span></button>
+  <button id="bMute" class="grey hide">🎤<span>Tắt tiếng</span></button>
+  <button id="bCam" class="grey hide">📷<span>Bật camera</span></button>
+  <button id="bEnd" class="red hide">✆<span>Kết thúc</span></button>
+</div>
+<audio id="remote" autoplay></audio>
+<video id="rv" autoplay playsinline muted></video>
+<video id="lv" class="hide" autoplay playsinline muted></video>
+<script>
+'use strict';
+// The parents' computer program (kids_talk_parent.py): a child's call (relay dir 'up': we answer its offer),
+// or Gọi lại after a missed call (dir 'down': we make the offer). The program encrypts / decrypts the SDP.
+const $ = (id) => document.getElementById(id);
+const NAME = { bo: 'Bố', me: 'Mẹ' };
+const qs = new URLSearchParams(location.search);
+const KID = qs.get('name') || 'Con';
+let C = { id: qs.get('id'), out: !!qs.get('out'), device: qs.get('device') };
+// This window, for the relay: only the device that answered a child's call can end it.
+const LEG = 'p' + Math.random().toString(36).slice(2, 12);
+let pc = null, mic = null, t0 = 0, timer = null, poller = null, ended = false, dc = null;
+const AUTO = false;
+
+async function call(path, body) {
+  const r = await fetch(path, body === undefined ? {} : { method: 'POST', headers: { 'content-type': 'application/json', 'x-bo': '1' }, body: JSON.stringify(body), keepalive: true });
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(j.error || r.status);
+  return j;
+}
+function show(title, sub, mode) {
+  document.body.classList.toggle('ringing', mode === 'ringing' || mode === 'calling');
+  $('title').textContent = title; $('sub').textContent = sub || '';
+  $('bAnswer').classList.toggle('hide', mode !== 'ringing');
+  $('bAnswerCam').classList.toggle('hide', !(mode === 'ringing' && C.vid && !AUTO && navigator.mediaDevices));
+  $('bMute').classList.toggle('hide', mode !== 'talking');
+  $('bCam').classList.toggle('hide', !((mode === 'talking' || mode === 'calling') && !AUTO && KTV.can(pc) && navigator.mediaDevices));
+  $('bEnd').classList.toggle('hide', mode === 'over');
+  $('bEnd').querySelector('span').textContent = mode === 'ringing' ? 'Từ chối' : mode === 'calling' ? 'Hủy' : 'Kết thúc';
+}
+const pad = (n) => String(n).padStart(2, '0');
+const clock = (ms) => { const s = Math.floor(ms / 1000); return `${Math.floor(s / 60)}:${pad(s % 60)}`; };
+// The SDP goes out with every ICE candidate in it (no trickle). Waiting for gathering to complete can take
+// seconds (one STUN/TURN address or network interface that does not answer holds it up to the time limit), so it
+// is enough once there is a way through the TURN relay (or, with no TURN, a public address), plus a moment for
+// the others. The same rule in the parents' app (app.js), the child's call page and the phone app (gatheredSdp).
+function gather(p, ms = 5000) {
+  const turn = (p.getConfiguration().iceServers || []).some((s) => [].concat(s.urls || []).some((u) => /^turns?:/.test(u)));
+  const good = turn ? / typ relay/ : / typ srflx/;
+  return new Promise((res) => {
+    const t0 = Date.now();
+    let seen = 0;
+    const iv = setInterval(() => {
+      const now = Date.now();
+      if (!seen && good.test(p.localDescription?.sdp || '')) seen = now;
+      if (p.iceGatheringState === 'complete' || p.signalingState === 'closed' || (seen && now - seen >= 300) || now - t0 >= ms) {
+        clearInterval(iv); res();
+      }
+    }, 50);
+  });
+}
+// ---------------------------------------------------------------- trickle ICE (the same code in every call page)
+// The relay keeps one SDP per side. The caller sends its offer at once (trickle: true) and each side sends its
+// whole SDP again as ICE candidates come (TRK.out); the other side adds the candidates it has not had (TRK.add).
+// A side that does not know trickle reads the SDP when it answers or connects, with the candidates of that time.
+const TRK = {
+  // Our SDP to the relay again whenever it has gained candidates (at most every 250 ms).
+  out(pc, sent, send) {
+    let busy = false, t = null;
+    const kick = () => { if (!t && pc.signalingState !== 'closed') t = setTimeout(go, 250); };
+    const go = async () => {
+      t = null;
+      const sdp = pc.localDescription?.sdp;
+      if (busy || !sdp || sdp === sent || pc.signalingState === 'closed') return;
+      busy = true;
+      try { await send(sdp); sent = sdp; busy = false; kick(); } catch { busy = false; }   // failed: next candidate
+    };
+    pc.addEventListener('icecandidate', kick);
+    kick();
+  },
+  seen: (sdp) => new Set(cands(sdp || '').map((c) => c.candidate)),
+  // The other side's SDP: add its candidates not added yet (seen: those already in, see TRK.seen).
+  add(pc, sdp, seen) {
+    if (!sdp || !pc?.remoteDescription || pc.signalingState === 'closed') return;
+    for (const c of cands(sdp)) if (!seen.has(c.candidate)) { seen.add(c.candidate); pc.addIceCandidate(c).catch(() => {}); }
+  },
+};
+// The SDP's ICE candidates, one per line (Chrome puts a=mid after the candidates of its m= section).
+function cands(sdp) {
+  const secs = sdp.split(/\r?\n(?=m=)/).slice(1);
+  return secs.flatMap((sec, i) => {
+    const mid = (sec.match(/^a=mid:(\S+)/m) || [])[1] ?? null;
+    return [...sec.matchAll(/^a=(candidate:.+?)\r?$/gm)].map((m) => ({ candidate: m[1].trim(), sdpMid: mid, sdpMLineIndex: i }));
+  });
+}
+// Until the SDP has a first ICE candidate (a network path exists at all): milliseconds with trickle.
+function firstCand(p, ms = 15000) {
+  return new Promise((res) => {
+    const t0 = Date.now();
+    const iv = setInterval(() => {
+      if (/a=candidate/.test(p.localDescription?.sdp || '') || p.iceGatheringState === 'complete' || p.signalingState === 'closed' || Date.now() - t0 >= ms) { clearInterval(iv); res(); }
+    }, 20);
+  });
+}
+async function makePc(offerer) {
+  const ice = await call('/api/call/ice');
+  mic = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true } });
+  pc = new RTCPeerConnection({ iceServers: ice.iceServers });
+  for (const t of mic.getTracks()) pc.addTrack(t, mic);
+  if (offerer) useDc(KTV.slot(pc, mic, true));
+  pc.ontrack = (e) => {
+    if (e.track.kind === 'video') { $('rv').srcObject = new MediaStream([e.track]); return; }
+    $('remote').srcObject = e.streams[0] || new MediaStream([e.track]); $('remote').play().catch(() => {});
+  };
+  pc.onconnectionstatechange = () => {
+    if (pc.connectionState === 'connected') {
+      KTV.connected(pc);
+      setTimeout(async () => { if (!ended) { C.via = await KTV.via(pc) || C.via; KTV.path(pc, C.via); } }, 1500);
+      talking();
+    }
+    if (pc.connectionState === 'failed') hangup('Không kết nối được');
+  };
+}
+function talking() {
+  if (t0) return;
+  t0 = Date.now();
+  const tick = () => show(`Đang nói chuyện với ${KID}`, clock(Date.now() - t0), 'talking');
+  tick(); timer = setInterval(tick, 1000);
+}
+function over(text) {
+  if (ended) return;
+  ended = true;
+  clearInterval(timer); clearInterval(poller);
+  KTV.stop(); camShown();
+  document.body.classList.remove('video');
+  mic?.getTracks().forEach((t) => t.stop());
+  try { pc?.close(); } catch {}
+  show(text, 'Cửa sổ sẽ tự đóng', 'over');
+  setTimeout(() => window.close(), 3000);
+}
+function hangup(text) {
+  if (ended) return;
+  if (C.id) call('/api/call/end', { id: C.id, via: C.via, from: LEG }).catch(() => {});
+  over(text || 'Đã kết thúc');
+}
+function endText(x) {
+  const len = x.answered_at ? ' · ' + clock(x.ended_at - x.answered_at) : '';
+  if (x.reason === 'hangup') return (x.ended_by === 'con' ? `${KID} đã tắt máy` : 'Đã kết thúc') + len;
+  if (x.answerer && x.answerer !== x.me) return `${NAME[x.answerer] || 'Người khác'} đã nghe máy`;
+  if (x.dir === 'up') return { cancelled: `${KID} đã tắt máy`, missed: 'Cuộc gọi nhỡ', lost: 'Mất kết nối' }[x.reason] || 'Đã kết thúc';
+  return { declined: `${KID} đang bận`, missed: `${KID} chưa nghe máy`, locked: `Máy của ${KID} đang khóa`, nologin: `${KID} chưa đăng nhập máy`, lost: 'Mất kết nối' }[x.reason] || 'Đã kết thúc';
+}
+// Every second while ringing, 4 times a second while connecting (the child's ICE candidates come this way),
+// every 5 s once talking (the relay's lost-call timeout is 20 s).
+function startPolling() {
+  let polled = 0, busy = false;
+  poller = setInterval(async () => {
+    if (busy || Date.now() - polled < (t0 ? 5000 : C.seen ? 250 : 1000)) return;
+    polled = Date.now();
+    busy = true;
+    try {
+      const x = await call('/api/call/info?id=' + encodeURIComponent(C.id));
+      if (x.state === 'ended') return over(endText(x));
+      if (!C.out && x.state === 'active' && !C.answering) return over(x.answerer === x.me ? 'Đã nghe máy trên thiết bị khác' : `${NAME[x.answerer] || 'Người khác'} đã nghe máy`);
+      if (C.out && x.state === 'active' && x.answer && !C.remote) {
+        C.remote = true;
+        show(`${KID} đã nghe máy`, 'Đang kết nối…', 'calling');
+        await pc.setRemoteDescription({ type: 'answer', sdp: x.answer });
+        C.seen = TRK.seen(x.answer);
+      } else if (C.seen) TRK.add(pc, C.out ? x.answer : x.offer, C.seen);   // more candidates (trickle)
+    } catch (e) { if (/không thấy|404/i.test(e.message)) over('Đã kết thúc'); }
+    finally { busy = false; }
+  }, 250);
+}
+
+async function incoming() {
+  const x = await call('/api/call/info?id=' + encodeURIComponent(C.id));
+  if (x.state !== 'ringing') return over(x.state === 'ended' ? endText(x) : 'Đã kết thúc');
+  C.vid = /m=video/.test(x.offer || '');   // the child's device can do video (an older app cannot)
+  show(`${KID} đang gọi${x.video ? ' video' : ''}`, C.vid ? 'Bấm Nghe, hoặc 📹 để nghe có hình' : 'Bấm Nghe để nói chuyện', 'ringing');
+  startPolling();
+  $('bAnswerCam').onclick = () => answer(true);
+  $('bAnswer').onclick = () => answer(false);
+  const answer = async (cam) => {
+    C.answering = true;
+    show('Đang kết nối…', '', 'calling');
+    try {
+      const y = await call('/api/call/info?id=' + encodeURIComponent(C.id));
+      if (y.state !== 'ringing') return over(endText(y));
+      await makePc(false);
+      await pc.setRemoteDescription({ type: 'offer', sdp: y.offer });
+      C.seen = TRK.seen(y.offer);
+      useDc(KTV.slot(pc, mic, false));
+      if (cam) { await KTV.set(true, [{ pc, dc }]).catch(() => { $('sub').textContent = 'Không bật được camera'; }); camShown(); }
+      await pc.setLocalDescription(await pc.createAnswer());
+      await (y.trickle ? firstCand(pc, 1000) : gather(pc));   // the child's device trickles: answer at once
+      if (!/a=candidate/.test(pc.localDescription.sdp)) { $('sub').textContent = 'Đang chờ mạng…'; await gather(pc, 15000); }
+      const sent = pc.localDescription.sdp;
+      await call('/api/call/answer', { id: C.id, answer: sent, from: LEG });
+      TRK.out(pc, sent, (sdp) => call('/api/call/sdp', { id: C.id, sdp, from: LEG }));
+    } catch (e) { hangup('Không nghe được: ' + e.message); }
+  };
+  if (qs.get('answer')) answer(!!qs.get('cam'));   // Nghe from the notification
+}
+async function outgoing() {
+  show(`Đang gọi ${KID}…`, 'Đang bật micro', 'calling');
+  try {
+    await makePc(true);
+    if (qs.get('video')) { await KTV.set(true, [{ pc, dc }]).catch(() => {}); camShown(); }
+    await pc.setLocalDescription(await pc.createOffer());
+    $('sub').textContent = 'Đang chuẩn bị…';
+    await firstCand(pc, 1000);   // trickle: the rest of the candidates follow (TRK.out)
+    if (!/a=candidate/.test(pc.localDescription.sdp)) { $('sub').textContent = 'Đang chờ mạng…'; await firstCand(pc, 15000); }
+    if (ended) return;
+    const sent = pc.localDescription.sdp;
+    const r = await call('/api/call/start', { offer: sent, device: C.device, trickle: true });
+    C.id = r.id;
+    TRK.out(pc, sent, (sdp) => call('/api/call/sdp', { id: C.id, sdp, from: LEG }));
+    $('sub').textContent = `Máy của ${KID} đang đổ chuông`;
+    startPolling();
+  } catch (e) { over('Không gọi được: ' + e.message); }
+}
+$('bEnd').onclick = () => hangup(!C.out && !pc ? 'Đã từ chối' : 'Đã kết thúc');
+$('bMute').onclick = () => {
+  const t = mic?.getAudioTracks()[0];
+  if (!t) return;
+  t.enabled = !t.enabled;
+  $('bMute').classList.toggle('on', !t.enabled);
+  $('bMute').querySelector('span').textContent = t.enabled ? 'Tắt tiếng' : 'Bật tiếng';
+};
+window.addEventListener('pagehide', () => { if (!ended && C.id) call('/api/call/end', { id: C.id, via: C.via, from: LEG }).catch(() => {}); });
+// Camera: our side (a button press only), and the other side's picture when it turns its camera on.
+function camShown() {
+  $('lv').srcObject = KTV.cam; $('lv').classList.toggle('hide', !KTV.cam);
+  $('bCam').classList.toggle('on', !!KTV.cam);
+  $('bCam').querySelector('span').textContent = KTV.cam ? 'Tắt camera' : 'Bật camera';
+}
+function useDc(d) {
+  dc = d;
+  KTV.listen(dc, (on) => { document.body.classList.toggle('video', on); if (on) $('rv').play().catch(() => {}); });
+}
+$('bCam').onclick = async () => {
+  try { await KTV.set(!KTV.cam, [{ pc, dc }]); } catch (e) { $('sub').textContent = /NotAllowed|Permission/i.test(e.name + e.message) ? 'Chưa cho phép dùng camera' : 'Không bật được camera'; }
+  camShown();
+};
+// ---------------------------------------------------------------- video (the same code in every call page)
+// Every call has a video slot both ways from the start (no camera on = no video traffic), so either side turns
+// its camera on or off at any time without a new offer; a small data channel tells the other side. The
+// camera captures 720p; a call that goes direct (device to device) sends HD (720p, up to 2 Mbps), one through
+// the TURN relay (or not known yet) 360p at most 600 kbps, light on the relay. The camera only ever starts
+// from a button press, never by itself (not for a call that answers by itself either).
+const KTV = {
+  Q: { width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 30, max: 30 } },
+  BPS: 600000,
+  BPS_HD: 2000000,
+  cam: null,   // our camera stream, shared by every leg of the call
+  // The caller: before createOffer. The answerer: after setRemoteDescription(offer), before createAnswer.
+  slot(pc, stream, offerer) {
+    if (offerer) pc.addTransceiver('video', { direction: 'sendrecv', streams: [stream] });
+    else {
+      const t = KTV.tx(pc);
+      if (t) { t.direction = 'sendrecv'; try { t.sender.setStreams?.(stream); } catch {} }
+    }
+    return pc.createDataChannel('kt', { negotiated: true, id: 0 });
+  },
+  tx: (pc) => pc?.getTransceivers().find((x) => x.receiver.track?.kind === 'video' && !x.stopped) || null,
+  // The other side can take video (an older app may have refused the slot).
+  can(pc) { const t = KTV.tx(pc); return !!t && (!t.currentDirection || /send/.test(t.currentDirection)); },
+  async set(on, legs) {   // legs: [{ pc, dc }]
+    if (on && !KTV.cam) KTV.cam = await navigator.mediaDevices.getUserMedia({ video: KTV.Q });
+    const track = on ? KTV.cam.getVideoTracks()[0] : null;
+    if (!on) KTV.stop();   // before telling the other side (it reads KTV.cam)
+    for (const l of legs) {
+      const t = KTV.tx(l.pc);
+      if (!t) continue;
+      await t.sender.replaceTrack(track).catch(() => {});
+      if (track) KTV.cap(l.pc);
+      KTV.say(l.dc);
+    }
+    return !!KTV.cam;
+  },
+  // HD only on a direct path (pc.ktVia, see path()); else scaled down to 360p.
+  cap(pc) {
+    try {
+      const s = KTV.tx(pc)?.sender;
+      if (!s?.track) return;
+      const p = s.getParameters();
+      if (!p.encodings?.length) return;   // not negotiated yet: again once connected
+      const hd = pc.ktVia === 'direct';
+      const st = s.track.getSettings?.() || {};
+      const short = Math.min(st.width || 720, st.height || 720);
+      p.encodings[0].maxBitrate = hd ? KTV.BPS_HD : KTV.BPS;
+      p.encodings[0].scaleResolutionDownBy = hd ? 1 : Math.max(1, short / 360);
+      s.setParameters(p).catch(() => {});
+    } catch {}
+  },
+  connected(pc) { KTV.cap(pc); },
+  // How this call goes, once connected: 'direct' → HD.
+  path(pc, via) { pc.ktVia = via; KTV.cap(pc); },
+  say(dc) { if (dc?.readyState === 'open') dc.send(JSON.stringify({ cam: !!KTV.cam })); },
+  listen(dc, onCam) {
+    dc.onopen = () => KTV.say(dc);
+    dc.onmessage = (e) => { try { const j = JSON.parse(e.data); if ('cam' in j) onCam(!!j.cam); } catch {} };
+  },
+  stop() { KTV.cam?.getTracks().forEach((t) => t.stop()); KTV.cam = null; },
+  // 'direct' (device to device) or 'turn' (through the TURN relay): the relay counts them to size TURN.
+  async via(pc) {
+    try {
+      const st = await pc.getStats();
+      let pair;
+      st.forEach((r) => { if (r.type === 'transport' && r.selectedCandidatePairId) pair = st.get(r.selectedCandidatePairId); });
+      if (!pair) st.forEach((r) => { if (r.type === 'candidate-pair' && r.nominated && r.state === 'succeeded') pair = r; });
+      if (!pair) return undefined;
+      const a = st.get(pair.localCandidateId), b = st.get(pair.remoteCandidateId);
+      return a?.candidateType === 'relay' || b?.candidateType === 'relay' ? 'turn' : 'direct';
+    } catch { return undefined; }
+  },
+};
+
+(C.out ? outgoing() : incoming()).catch((e) => over('Lỗi: ' + e.message));
+</script>
+</body>
+</html>

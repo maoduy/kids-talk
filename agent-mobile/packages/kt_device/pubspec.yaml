@@ -1,0 +1,21 @@
+name: kt_device
+description: "Gọi điện - Nhắn tin con: phone features the agent needs (lock, screen time, audio focus, Apple push)."
+version: 0.1.0
+publish_to: none
+
+environment:
+  sdk: ^3.11.5
+  flutter: '>=3.3.0'
+
+dependencies:
+  flutter:
+    sdk: flutter
+
+flutter:
+  plugin:
+    platforms:
+      android:
+        package: app.kidstalk.kt_device
+        pluginClass: KtDevicePlugin
+      ios:
+        pluginClass: KtDevicePlugin

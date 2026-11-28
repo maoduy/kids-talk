@@ -20,13 +20,17 @@ mình, nên **dữ liệu không đi qua máy chủ của ai khác**.
 | 💬 Nhắn tin | Hiện thông báo trên máy con, đọc to (giọng Piper `vi_VN-vais1000`), có nút trả lời nhanh |
 | 🎙️ Ghi âm hai chiều | Bố mẹ gửi đoạn ghi âm; con nói trả lời sau tiếng bíp, máy tự dừng khi con im 2 giây |
 | 🔁 Lặp lại | Phát đi phát lại mỗi 10 giây (tối đa 1 giờ) đến khi con bấm Dừng hoặc trả lời |
-| 📞 Gọi thoại | WebRTC; "Gọi tự trả lời" để máy con tự nghe máy; con cũng gọi được bố mẹ |
+| 📞 Gọi thoại | WebRTC; "Gọi tự trả lời" để máy con tự nghe máy; con gọi **Mẹ**, **Bố** hoặc **Cả hai** (chỉ máy của người được gọi đổ chuông) |
+| 💻 Máy tính bố mẹ | Chương trình nhỏ cho Linux ([`agent-parent/`](agent-parent/)): đổ chuông khi con gọi kể cả khi không mở trang web, có nút Nghe / Từ chối; cuộc gọi không ai nghe (cả lúc máy tắt hay ngủ) hiện thành **cuộc gọi nhỡ**, bấm Gọi lại |
 | ✅ Việc cần làm | Giao việc có hạn, máy con nhắc khi tới hạn, con đánh dấu xong |
 | 🖥️ Máy con | Đang mở ứng dụng gì, thời gian dùng máy hôm nay, chụp màn hình từ xa |
 | 🔒 Khóa máy | Khóa tài khoản của con đến giờ hẹn hoặc đến khi bố mẹ mở; tự mở khi hết giờ kể cả lúc mất mạng |
+| ⏰ Giờ dùng máy | Đặt giờ được dùng cho từng ngày trong tuần (vd T2–T6 07:00–21:00); ngoài giờ máy tự khóa theo đồng hồ của máy, kể cả lúc mất mạng. "Cho thêm giờ" 15 phút–2 giờ. Khi máy đang khóa, con **vẫn nghe được cuộc gọi của bố mẹ**; gọi xong máy khóa lại |
 | 👨‍👩‍👧‍👦 Nhiều con | Mỗi con một máy; nhắn/gọi một máy hoặc tất cả; Bố và Mẹ đăng nhập riêng (passkey) |
 
-Máy con: **Ubuntu 24.04 (GNOME)** hoặc **Windows 11**. Bố mẹ: điện thoại bất kỳ có trình duyệt
+Máy con: **Ubuntu 24.04 (GNOME)**, **Windows 11**, hoặc **điện thoại Android / iPhone** của con (xem
+[`agent-mobile/`](agent-mobile/README.md); iPhone bị iOS giới hạn nhiều hơn). Bố mẹ: ứng dụng trên điện thoại
+(cùng [`agent-mobile/`](agent-mobile/README.md), đổ chuông như cuộc gọi thường khi con gọi), hoặc điện thoại bất kỳ có trình duyệt
 (Android/iPhone; cài như ứng dụng PWA để nhận thông báo).
 
 ### Cách hoạt động
@@ -34,19 +38,30 @@ Máy con: **Ubuntu 24.04 (GNOME)** hoặc **Windows 11**. Bố mẹ: điện tho
 ```
 Điện thoại bố mẹ (PWA) ──HTTPS──▶ Relay (Cloudflare Worker + D1 + KV, của chính gia đình)
                                         ▲
-                       long-poll 25 s   │ HTTPS
+             WebSocket (hoặc long-poll) │ HTTPS
                                         │
                      Máy con: agent (dịch vụ quản trị) + cửa sổ của con
 ```
 
 - **Relay** (`worker/`): Cloudflare Worker, cơ sở dữ liệu D1, KV cho ảnh màn hình và ghi âm,
   Web Push cho điện thoại. Nằm trong gói miễn phí của Cloudflare với một gia đình vài máy.
-- **Agent máy con** chạy bằng quyền quản trị (con không tắt được), giữ một lượt chờ 25 giây tới relay
-  và nhận tin ngay khi bố mẹ gửi.
+- **Agent máy con** chạy bằng quyền quản trị (con không tắt được), giữ một kết nối WebSocket tới relay
+  và nhận tin ngay khi bố mẹ gửi (dưới nửa giây).
+- **Tự chuyển sang chờ sẵn (long-poll)** khi WebSocket không chạy được: relay chưa bật WebSocket, mạng chặn
+  WebSocket (bộ lọc web, proxy), hoặc kết nối rớt 3 lần trong 5 phút. Sau 15 phút (rồi lâu dần) thiết bị thử lại
+  WebSocket. Cả hai cách dùng chung số phiên bản nên đổi qua lại không mất tin. Ép một cách:
+  `"transport": "ws"` hoặc `"poll"` trong `agent.json` / `parent.json` (mặc định `"auto"`).
+- **Ít yêu cầu tới relay**: máy con chỉ đồng bộ định kỳ mỗi 30 phút (lưới an toàn, vì thay đổi đã tới ngay qua
+  WebSocket) và chỉ gửi trạng thái khi nó thay đổi. Khi bố mẹ mở app xem, máy con được hỏi trạng thái mới ngay.
   - Linux (`agent/`): dịch vụ systemd, tiện ích GNOME để đọc ứng dụng đang mở và chụp màn hình.
   - Windows (`agent-win/`): tác vụ SYSTEM + một tiến trình nhỏ trong phiên của con (thông báo, âm thanh, micro).
-- **Cuộc gọi**: WebRTC, âm thanh mã hoá đầu-cuối (DTLS-SRTP). Nếu mạng của con chặn UDP, cần một máy
-  chủ TURN (coturn của bạn, hoặc Cloudflare Realtime TURN).
+- **Cuộc gọi**: WebRTC, âm thanh mã hoá đầu-cuối (DTLS-SRTP). Âm thanh đi **thẳng giữa hai máy**; relay chỉ
+  chuyển lời mời gọi lúc bắt đầu. Nếu mạng chặn mọi đường trực tiếp (vd chỉ cho TCP 443 ra), cuộc gọi chỉ được
+  khi relay có máy chủ TURN (coturn của bạn, hoặc Cloudflare Realtime TURN); WebRTC tự dùng nó khi cần.
+  `"call_relay": true` trong `agent.json` bắt mọi cuộc gọi đi qua TURN.
+- **Gọi video**: mỗi bên bấm 📷 để bật hoặc tắt camera bất cứ lúc nào trong cuộc gọi (bố mẹ có thêm nút 📹 để gọi
+  video ngay). Camera chỉ bật khi có người bấm, không bao giờ tự bật, kể cả với cuộc gọi tự trả lời. 360p, tối đa
+  600 kbps. Relay ghi mỗi cuộc gọi đi thẳng hay qua TURN (cột `via` trong bảng `calls`).
 
 ### Mã hoá đầu-cuối và quyền riêng tư
 
@@ -132,6 +147,25 @@ cd agent-win
 
 Nên tắt chế độ ngủ khi cắm sạc, để bố mẹ luôn gọi được.
 
+**4c. Điện thoại Android / iPhone của con**: cài ứng dụng trong [`agent-mobile/`](agent-mobile/README.md),
+rồi quét mã QR mà bước 3 hiện ra. iPhone cần thêm tài khoản Apple Developer và 4 secret `APNS_*` cho relay.
+
+**5. Máy tính Linux của bố mẹ** (không bắt buộc, không cần quyền quản trị): trong app, Cài đặt → **Ứng dụng của bố mẹ**,
+chọn Bố hoặc Mẹ, bấm Tạo mã, rồi chạy lệnh hiện ra trên máy tính của người đó:
+
+```bash
+sudo apt install libnotify-bin python3-cryptography   # thường đã có sẵn trên Ubuntu
+cd agent-parent && ./install.sh kidstalk:…
+```
+
+Chạy như dịch vụ của chính người dùng (`systemctl --user status kids-talk-parent`), dùng khoảng 25 MB RAM, gần như
+không tốn CPU; cửa sổ gọi (Chrome) chỉ mở khi đang nói chuyện.
+
+**Relay cài trước bản này** (con chọn gọi Mẹ / Bố): chạy một lần
+`npx wrangler d1 execute kids-talk --remote --file migrate-call-target.sql` rồi `npx wrangler deploy`.
+Để bật WebSocket, chép khối `[[durable_objects.bindings]]` và `[[migrations]]` từ `wrangler.toml.example` vào
+`wrangler.toml` trước khi deploy (không có khối đó thì các thiết bị vẫn dùng long-poll như trước).
+
 **Nếu cần mở khóa bằng tay** (đăng nhập tài khoản quản trị):
 Linux `sudo passwd -u <tài-khoản-của-con>` · Windows `Get-LocalUser <tài-khoản-của-con> | Enable-LocalUser`.
 
@@ -159,13 +193,17 @@ Free and open source (AGPL-3.0). Every family runs its own relay on its own free
 | 💬 Messages | Notification on the child's computer, read aloud (Piper voice `vi_VN-vais1000`), quick replies |
 | 🎙️ Voice clips both ways | Parents send a recording; the child answers after a beep, recording stops after 2 s of silence |
 | 🔁 Repeat | Plays every 10 s (up to 1 h) until the child presses Stop or answers |
-| 📞 Voice calls | WebRTC; "auto-answer" calls; the child can call the parents too |
+| 📞 Voice calls | WebRTC; "auto-answer" calls; the child calls **Mom**, **Dad** or **Both** (only that parent's devices ring) |
+| 💻 Parent's computer | A small Linux program ([`agent-parent/`](agent-parent/)): rings when a child calls even with the web app closed, with Answer / Decline; a call nobody answered (also while the computer was off or asleep) stays as a **missed call** with Call back |
 | ✅ Tasks | Tasks with due times, reminders on the computer, the child ticks them off |
 | 🖥️ Computer | Current app, today's screen time, remote screenshot |
 | 🔒 Hard lock | Disables the child's account until a time or until unlocked; unlocks on time even offline |
+| ⏰ Allowed hours | Allowed hours per weekday; outside them the device locks itself by its own clock, also offline. "Cho thêm giờ" grants 15 min–2 h. A locked device still takes the parents' calls: the lock steps aside for the call and comes back after it |
 | 👨‍👩‍👧‍👦 Several children | One computer per child; message/call one or all; Dad and Mom sign in separately (passkeys) |
 
-Child's computer: **Ubuntu 24.04 (GNOME)** or **Windows 11**. Parents: any phone browser
+Child's device: **Ubuntu 24.04 (GNOME)**, **Windows 11**, or the child's **Android phone / iPhone** (see
+[`agent-mobile/`](agent-mobile/README.md); iOS allows less). Parents: the same app in parent mode (a child's call
+rings like a phone call), or any phone browser
 (Android/iPhone; install it as a PWA for notifications).
 
 ### How it works
@@ -173,20 +211,33 @@ Child's computer: **Ubuntu 24.04 (GNOME)** or **Windows 11**. Parents: any phone
 ```
 Parent's phone (PWA) ──HTTPS──▶ Relay (Cloudflare Worker + D1 + KV, owned by the family)
                                        ▲
-                      long-poll 25 s   │ HTTPS
+               WebSocket (or long-poll) │ HTTPS
                                        │
                  Child's computer: agent (admin service) + the child's window
 ```
 
 - **Relay** (`worker/`): Cloudflare Worker, D1 database, KV for screenshots and voice clips, Web Push.
   A family with a few computers fits in Cloudflare's free plan.
-- **Agent** runs with admin rights (the child cannot stop it), holds a 25-second long-poll to the relay
-  and gets messages as soon as they are sent.
+- **Agent** runs with admin rights (the child cannot stop it), keeps a WebSocket to the relay and gets
+  messages as soon as they are sent (under half a second).
+- **Long-poll fallback, automatic**: when WebSocket does not work (the relay has no WebSocket yet, the network
+  blocks it, or it drops 3 times in 5 minutes) a device long-polls instead and tries WebSocket again after
+  15 minutes (then longer). Both use the same version number, so switching never loses a message. Force one
+  with `"transport": "ws"` or `"poll"` in `agent.json` / `parent.json` (default `"auto"`).
+- **Few relay requests**: a child's device syncs on a timer only every 30 minutes (a safety net, since changes
+  arrive at once over WebSocket) and uploads its status only when it changed. A parent opening the app asks the
+  device for a fresh status right away.
   - Linux (`agent/`): systemd service plus a GNOME Shell extension for the focused app and screenshots.
   - Windows (`agent-win/`): a SYSTEM scheduled task plus a small helper in the child's session
     (popups, sound, microphone).
-- **Calls**: WebRTC, audio encrypted end to end (DTLS-SRTP). If the child's network blocks UDP you need
-  a TURN server (your own coturn, or Cloudflare Realtime TURN).
+- **Calls**: WebRTC, audio encrypted end to end (DTLS-SRTP). Audio goes **directly between the two devices**;
+  the relay only passes the call offer at the start. If a network blocks every direct path (e.g. only TCP 443
+  out), calls need a TURN server on the relay (your own coturn, or Cloudflare Realtime TURN); WebRTC falls back
+  to it by itself. `"call_relay": true` in `agent.json` forces every call through TURN.
+- **Video calls**: either side presses 📷 to turn its camera on or off at any time during a call (parents also
+  have 📹 to start a video call). The camera only starts from a button press, never by itself, not even for a
+  call that answers by itself. 360p, at most 600 kbps. The relay records whether each call went direct or
+  through TURN (column `via` in `calls`).
 
 ### End-to-end encryption and privacy
 
@@ -271,6 +322,25 @@ cd agent-win
 ```
 
 Turn off sleep while plugged in, so parents can always reach the computer.
+
+**4c. Child's Android phone / iPhone**: install the app in [`agent-mobile/`](agent-mobile/README.md) and scan
+the QR code shown in step 3. iPhones also need an Apple Developer account and the relay secrets `APNS_*`.
+
+**5. Parent's Linux computer** (optional, no admin rights): in the app, Settings → **Parents' apps**, pick Bố or Mẹ,
+press Create code, then run the command shown on that parent's computer:
+
+```bash
+sudo apt install libnotify-bin python3-cryptography   # usually already there on Ubuntu
+cd agent-parent && ./install.sh kidstalk:…
+```
+
+It runs as a user service (`systemctl --user status kids-talk-parent`), uses about 25 MB of RAM and almost no CPU;
+the call window (Chrome) only opens during a call.
+
+**Relay set up before this version** (child picks Mom / Dad): run once
+`npx wrangler d1 execute kids-talk --remote --file migrate-call-target.sql`, then `npx wrangler deploy`.
+To turn on WebSocket, copy the `[[durable_objects.bindings]]` and `[[migrations]]` blocks from
+`wrangler.toml.example` into `wrangler.toml` before deploying (without them devices keep long-polling).
 
 **Manual unlock** (from an admin account):
 Linux `sudo passwd -u <child-account>` · Windows `Get-LocalUser <child-account> | Enable-LocalUser`.

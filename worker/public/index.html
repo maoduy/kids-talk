@@ -31,7 +31,7 @@ nav button.act{color:var(--pri)}
 button.pri,button.sec{border:0;border-radius:10px;padding:10px 14px;font-size:15px;cursor:pointer}
 button.pri{background:var(--pri);color:#fff}
 button.sec{background:var(--con);color:var(--ink)}
-input[type=text],input[type=datetime-local],textarea{width:100%;font:inherit;padding:10px;border:1px solid var(--line);border-radius:10px;background:var(--bg);color:var(--ink)}
+input[type=text],input[type=datetime-local],input[type=time],textarea{width:100%;font:inherit;padding:10px;border:1px solid var(--line);border-radius:10px;background:var(--bg);color:var(--ink)}
 #msgs{display:flex;flex-direction:column;gap:6px;padding-bottom:8px}
 .m{max-width:82%;padding:8px 11px;border-radius:14px;white-space:pre-wrap;word-wrap:break-word}
 .m.bo{align-self:flex-end;background:var(--bo);color:#fff;border-bottom-right-radius:4px}
@@ -74,7 +74,7 @@ td.n{text-align:right;white-space:nowrap;color:var(--mute);padding-left:8px}
 .devbar{display:flex;gap:8px;padding:8px 16px;background:var(--card);border-bottom:1px solid var(--line);overflow-x:auto}
 .devbar button{border:1px solid var(--line);background:var(--bg);color:var(--ink);border-radius:16px;padding:5px 12px;font-size:14px;white-space:nowrap;cursor:pointer}
 .devbar button.act{background:var(--pri);color:#fff;border-color:var(--pri)}
-#btnCall,#btnAuto{padding:6px 10px;font-size:18px}
+#btnCall,#btnVideo,#btnAuto{padding:6px 10px;font-size:18px}
 #btnAuto small{font-size:10px;margin-left:1px}
 #callView{position:fixed;inset:0;z-index:20;background:#0d1b2a;color:#fff;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:14px;padding:24px}
 .cvIcon{font-size:64px}
@@ -85,7 +85,18 @@ td.n{text-align:right;white-space:nowrap;color:var(--mute);padding-left:8px}
 .cvb span{position:absolute;top:84px;font-size:13px;white-space:nowrap;color:#fff}
 .cvb.green{background:#1a7f37}.cvb.red{background:#d1242f}.cvb.grey{background:#3d4b5c}.cvb.on{background:#fff;color:#0d1b2a}
 #callView.ringing .cvIcon{animation:shake 1s infinite}
+#cvVids{position:absolute;inset:0;display:none;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));background:#000;z-index:-1}
+#callView.video #cvVids{display:grid}
+#cvVids video{width:100%;height:100%;min-height:0;object-fit:contain;background:#000}
+#cvVids video.off{display:none}
+#callView.video .cvIcon{display:none}
+#callView.video{justify-content:space-between}
+#callView.video .cvTitle,#callView.video .cvSub{text-shadow:0 1px 4px #000}
+#cvSelf{position:absolute;right:12px;top:12px;width:min(30vw,180px);border-radius:10px;transform:scaleX(-1);background:#000;box-shadow:0 2px 10px #0008}
 @keyframes shake{0%,100%{transform:rotate(0)}20%{transform:rotate(-15deg)}40%{transform:rotate(15deg)}60%{transform:rotate(-10deg)}}
+#schedDays .row{margin-top:6px;align-items:center}
+#schedDays b{width:34px;font-weight:600}
+#schedDays input{flex:1;min-width:0}
 </style>
 </head>
 <body>
@@ -105,7 +116,7 @@ td.n{text-align:right;white-space:nowrap;color:var(--mute);padding-left:8px}
   <div class="err" id="loginErr"></div>
 </section>
 
-<header id="hdr" class="hide"><h1>Gọi điện - Nhắn tin con</h1><span id="pres"></span><button class="sec" id="btnCall" title="Gọi cho con">📞</button><button class="sec" id="btnAuto" title="Gọi tự trả lời: máy con tự nghe máy, kể cả khi chưa đăng nhập">📞<small>tự</small></button></header>
+<header id="hdr" class="hide"><h1>Gọi điện - Nhắn tin con</h1><span id="pres"></span><button class="sec" id="btnCall" title="Gọi cho con">📞</button><button class="sec" id="btnVideo" title="Gọi video cho con">📹</button><button class="sec" id="btnAuto" title="Gọi tự trả lời: máy con tự nghe máy, kể cả khi chưa đăng nhập">📞<small>tự</small></button></header>
 
 <div id="devBar" class="devbar hide"></div>
 <div id="callView" class="hide">
@@ -114,10 +125,14 @@ td.n{text-align:right;white-space:nowrap;color:var(--mute);padding-left:8px}
   <div id="cvSub" class="cvSub"></div>
   <div class="cvBtns">
     <button id="cvAnswer" class="cvb green">📞<span>Nghe</span></button>
+    <button id="cvAnswerCam" class="cvb green hide">📹<span>Nghe có hình</span></button>
     <button id="cvMute" class="cvb grey">🎤<span>Tắt tiếng</span></button>
+    <button id="cvCam" class="cvb grey hide">📷<span>Bật camera</span></button>
     <button id="cvEnd" class="cvb red">✆<span>Kết thúc</span></button>
   </div>
   <audio id="callAudio" autoplay playsinline></audio>
+  <div id="cvVids"></div>
+  <video id="cvSelf" class="hide" autoplay playsinline muted></video>
 </div>
 
 <main id="tab-chat" class="hide"><div id="msgs"></div></main>
@@ -163,6 +178,25 @@ td.n{text-align:right;white-space:nowrap;color:var(--mute);padding-left:8px}
     </div>
     <div class="row hide" id="unlockRow" style="margin:0"><button class="pri" id="btnUnlock">🔓 Mở khóa</button></div>
   </div>
+  <div class="card" id="schedCard">
+    <div class="row" style="margin:0;align-items:center">
+      <div class="big" style="flex:1">⏰ Giờ dùng máy</div>
+      <label><input type="checkbox" id="schedOn"> Bật</label>
+    </div>
+    <div id="schedState" class="mute" style="margin:4px 0 8px">—</div>
+    <div id="schedDays"></div>
+    <div class="row">
+      <button id="btnSchedCopy">T2 → T3…T6</button>
+      <button class="pri" id="btnSched">Lưu giờ dùng máy</button>
+    </div>
+    <div class="mute" style="margin-top:6px">Ngoài giờ này máy tự khóa (theo đồng hồ của máy, cả khi mất mạng). Để trống một ngày = không dùng cả ngày.
+      Khi khóa, con vẫn nghe được cuộc gọi của bố mẹ; gọi xong máy khóa lại.</div>
+    <div class="row" style="align-items:center">
+      <select id="extraMin"><option value="15">15 phút</option><option value="30" selected>30 phút</option><option value="60">1 giờ</option><option value="120">2 giờ</option></select>
+      <button id="btnExtra">➕ Cho thêm giờ</button>
+      <button id="btnExtraOff" class="hide">Thôi cho thêm</button>
+    </div>
+  </div>
   <div class="card">
     <div class="row" style="margin:0;align-items:center"><div class="big" style="flex:1">Màn hình</div><button class="pri" id="btnShot">Chụp ngay</button></div>
     <div id="shot" class="mute"></div>
@@ -193,9 +227,25 @@ td.n{text-align:right;white-space:nowrap;color:var(--mute);padding-left:8px}
     <p class="mute">Khóa chỉ nằm trên điện thoại bố mẹ và máy của con, không bao giờ gửi lên relay. Mất hết các bản khóa thì không đọc lại được tin cũ.</p>
   </div>
   <div class="card">
-    <div class="big">💻 Thêm máy của con</div>
+    <div class="big">💻📱 Thêm máy của con</div>
+    <div id="devList" class="mute" style="margin-top:6px"></div>
     <div class="row"><input type="text" id="devName" placeholder="Tên con (vd: An)"><button class="sec" id="btnDevAdd">Tạo mã cài</button></div>
+    <div id="devQr" class="hide" style="text-align:center">
+      <p class="mute">📱 Điện thoại của con (Android/iPhone): mở ứng dụng "Gọi điện - Nhắn tin con" trên máy con, bấm Quét mã và quét mã này.</p>
+      <div id="devQrImg" style="background:#fff;padding:12px;display:inline-block;border-radius:8px;width:240px;height:240px"></div>
+    </div>
     <pre id="devCmd" class="mute" style="white-space:pre-wrap;word-break:break-all;font-size:12px"></pre>
+  </div>
+  <div class="card">
+    <div class="big">📱💻 Ứng dụng của bố mẹ (điện thoại, máy tính)</div>
+    <p class="mute">Điện thoại: cài ứng dụng "Gọi điện - Nhắn tin con" (thư mục agent-mobile), chọn "Bố mẹ" rồi quét mã. Máy tính Linux: chạy lệnh hiện ra bên dưới (thư mục agent-parent). Cả hai đổ chuông khi con gọi và hiện cuộc gọi nhỡ.</p>
+    <div class="row"><input type="text" id="appName" placeholder="Tên máy (vd: iPhone của Mẹ, Laptop của Bố)"><select id="appWho"><option value="bo">Bố</option><option value="me">Mẹ</option></select><button class="sec" id="btnAppTok">Tạo mã</button></div>
+    <div id="appQr" class="hide" style="text-align:center">
+      <p class="mute">Quét mã này bằng ứng dụng. Mã chỉ hiện một lần và có khóa gia đình: đừng chụp gửi qua chat.</p>
+      <div id="appQrImg" style="background:#fff;padding:12px;display:inline-block;border-radius:8px;width:240px;height:240px"></div>
+      <pre id="appCmd" class="mute" style="text-align:left;white-space:pre-wrap;word-break:break-all;font-size:12px"></pre>
+    </div>
+    <div id="appList" class="mute"></div>
   </div>
   <div class="card"><button class="sec" id="btnLogout">Đăng xuất</button></div>
 </main>
