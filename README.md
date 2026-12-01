@@ -19,6 +19,7 @@ mình, nên **dữ liệu không đi qua máy chủ của ai khác**.
 |---|---|
 | 💬 Nhắn tin | Hiện thông báo trên máy con, đọc to (giọng Piper `vi_VN-vais1000`), có nút trả lời nhanh |
 | 🎙️ Ghi âm hai chiều | Bố mẹ gửi đoạn ghi âm; con nói trả lời sau tiếng bíp, máy tự dừng khi con im 2 giây |
+| 📷 Ảnh và tệp hai chiều | Chụp ảnh (camera điện thoại hoặc webcam của máy con) hay gửi tệp bất kỳ tới 10 MB; ảnh tự thu nhỏ còn 1600 px; mã hoá đầu-cuối như ghi âm, giữ 30 ngày |
 | 🔁 Lặp lại | Phát đi phát lại mỗi 10 giây (tối đa 1 giờ) đến khi con bấm Dừng hoặc trả lời |
 | 📞 Gọi thoại | WebRTC; "Gọi tự trả lời" để máy con tự nghe máy; con gọi **Mẹ**, **Bố** hoặc **Cả hai** (chỉ máy của người được gọi đổ chuông) |
 | 💻 Máy tính bố mẹ | Chương trình nhỏ cho Linux ([`agent-parent/`](agent-parent/)): đổ chuông khi con gọi kể cả khi không mở trang web, có nút Nghe / Từ chối; cuộc gọi không ai nghe (cả lúc máy tắt hay ngủ) hiện thành **cuộc gọi nhỡ**, bấm Gọi lại |
@@ -76,6 +77,7 @@ dùng khóa khác nhau.
 | Lời nhắn khi khóa máy | Máy đang khóa hay mở, khóa đến mấy giờ |
 | Ứng dụng đang mở, tiêu đề cửa sổ, thời gian dùng máy | Máy online lúc nào; tên các máy |
 | Ảnh màn hình | Có lệnh chụp, lúc nào |
+| Ảnh và tệp gửi trong tin nhắn, tên tệp | Là ảnh hay tệp, dung lượng |
 | Âm thanh cuộc gọi (WebRTC DTLS-SRTP) và thông tin bắt tay cuộc gọi | Có cuộc gọi, ai gọi ai, bao lâu |
 
 - Dữ liệu bị sửa trên đường đi thì bị phát hiện (GCM có xác thực). Khi đã có khóa, máy của con **bỏ qua**
@@ -163,6 +165,8 @@ không tốn CPU; cửa sổ gọi (Chrome) chỉ mở khi đang nói chuyện.
 
 **Relay cài trước bản này** (con chọn gọi Mẹ / Bố): chạy một lần
 `npx wrangler d1 execute kids-talk --remote --file migrate-call-target.sql` rồi `npx wrangler deploy`.
+**Relay cài trước khi có ảnh và tệp**: chạy một lần
+`npx wrangler d1 execute kids-talk --remote --file migrate-files.sql` rồi `npx wrangler deploy`.
 Để bật WebSocket, chép khối `[[durable_objects.bindings]]` và `[[migrations]]` từ `wrangler.toml.example` vào
 `wrangler.toml` trước khi deploy (không có khối đó thì các thiết bị vẫn dùng long-poll như trước).
 
@@ -192,6 +196,7 @@ Free and open source (AGPL-3.0). Every family runs its own relay on its own free
 |---|---|
 | 💬 Messages | Notification on the child's computer, read aloud (Piper voice `vi_VN-vais1000`), quick replies |
 | 🎙️ Voice clips both ways | Parents send a recording; the child answers after a beep, recording stops after 2 s of silence |
+| 📷 Photos and files both ways | Take a photo (phone camera or the child's webcam) or send any file up to 10 MB; photos are shrunk to 1600 px; end-to-end encrypted like voice, kept 30 days |
 | 🔁 Repeat | Plays every 10 s (up to 1 h) until the child presses Stop or answers |
 | 📞 Voice calls | WebRTC; "auto-answer" calls; the child calls **Mom**, **Dad** or **Both** (only that parent's devices ring) |
 | 💻 Parent's computer | A small Linux program ([`agent-parent/`](agent-parent/)): rings when a child calls even with the web app closed, with Answer / Decline; a call nobody answered (also while the computer was off or asleep) stays as a **missed call** with Call back |
@@ -252,6 +257,7 @@ phones hold different keys.
 | The lock message | Whether a computer is locked, and until when |
 | Focused app, window titles, screen time | When a computer is online; computer names |
 | Screenshots | That a screenshot was asked for, and when |
+| Photos and files sent in messages, their names | Whether it is a photo or a file, its size |
 | Call audio (WebRTC DTLS-SRTP) and the call handshake (SDP) | That a call happened, between whom, how long |
 
 - Tampering is detected (GCM is authenticated). Once a key is set, the child's computer **ignores** any
@@ -339,6 +345,8 @@ the call window (Chrome) only opens during a call.
 
 **Relay set up before this version** (child picks Mom / Dad): run once
 `npx wrangler d1 execute kids-talk --remote --file migrate-call-target.sql`, then `npx wrangler deploy`.
+**Relay set up before photos and files**: run once
+`npx wrangler d1 execute kids-talk --remote --file migrate-files.sql`, then `npx wrangler deploy`.
 To turn on WebSocket, copy the `[[durable_objects.bindings]]` and `[[migrations]]` blocks from
 `wrangler.toml.example` into `wrangler.toml` before deploying (without them devices keep long-polling).
 

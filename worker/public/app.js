@@ -154,6 +154,10 @@ async function openState(j) {
     const p = await op(m.body);
     m.unread = p === null;
     m.body = p ?? UNREAD;
+    if (m.file) {
+      m.sealed = KT.isEnc(m.file_name);
+      m.file_name = (await op(m.file_name || '')) ?? '🔒 tệp (không đọc được)';
+    }
   }
   for (const t of j.tasks) t.title = (await op(t.title)) ?? '🔒 (không đọc được)';
   for (const d of j.devices || []) {
@@ -201,6 +205,94 @@ document.addEventListener('click', async (e) => {
     a.play().catch(() => {});
   } catch (err) { b.disabled = false; b.textContent = '⚠ ' + err.message; }
 });
+// ---------- photos and files in messages ----------
+const FILE_MAX = 10_000_000;
+const FURL = new Map();    // file key → blob URL of the decrypted bytes
+const MIME = { jpg: 'image/jpeg', jpeg: 'image/jpeg', png: 'image/png', gif: 'image/gif', webp: 'image/webp', heic: 'image/heic',
+  pdf: 'application/pdf', txt: 'text/plain', mp4: 'video/mp4', mp3: 'audio/mpeg' };
+const mimeOf = (name) => MIME[(String(name).split('.').pop() || '').toLowerCase()] || 'application/octet-stream';
+const kb = (n) => (n >= 1e6 ? (n / 1e6).toFixed(1) + ' MB' : Math.max(1, Math.round(n / 1e3)) + ' KB');
+async function fileUrl(key, name) {
+  if (FURL.has(key)) return FURL.get(key);
+  const r = await fetch('/api/file/' + encodeURIComponent(key), { credentials: 'same-origin' });
+  if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || r.status);
+  const plain = await KT.decBlob(await r.arrayBuffer());
+  if (!plain) throw new Error('không đọc được (thiếu khóa gia đình)');
+  const u = URL.createObjectURL(new Blob([plain], { type: mimeOf(name) }));
+  FURL.set(key, u);
+  return u;
+}
+// Photos load by themselves once they are in the chat; a file is fetched when tapped, then saved under its name.
+function loadImages(box) {
+  for (const el of box.querySelectorAll('[data-fimg]:not([data-busy])')) {
+    el.dataset.busy = '1';
+    fileUrl(el.dataset.fimg, el.dataset.name)
+      .then(() => { delete $('msgs').dataset.html; render(); })
+      .catch((err) => { el.textContent = '⚠ ' + err.message; });
+  }
+}
+document.addEventListener('click', async (e) => {
+  const img = e.target.closest('img[data-view]');
+  if (img) { $('viewImg').src = img.src; $('viewSave').href = img.src; $('viewSave').download = img.dataset.name; $('viewer').classList.remove('hide'); return; }
+  if (e.target.closest('#viewer') && !e.target.closest('#viewSave')) { $('viewer').classList.add('hide'); return; }
+  const b = e.target.closest('[data-file]');
+  if (!b || b.dataset.busy) return;
+  b.dataset.busy = '1';
+  const label = b.textContent;
+  b.textContent = '… ' + label;
+  try {
+    const a = document.createElement('a');
+    a.href = await fileUrl(b.dataset.file, b.dataset.name); a.download = b.dataset.name;
+    document.body.append(a); a.click(); a.remove();
+    b.textContent = label;
+  } catch (err) { b.textContent = '⚠ ' + err.message; }
+  delete b.dataset.busy;
+});
+// A photo: turned upright and shrunk to 1600 px JPEG (a phone photo is 3–8 MB, this is ~300 KB). GIFs go as they are.
+async function shrinkPhoto(file) {
+  if (file.type === 'image/gif') return null;
+  const bmp = await createImageBitmap(file, { imageOrientation: 'from-image' });
+  const k = Math.min(1, 1600 / Math.max(bmp.width, bmp.height));
+  const c = document.createElement('canvas');
+  c.width = Math.round(bmp.width * k); c.height = Math.round(bmp.height * k);
+  c.getContext('2d').drawImage(bmp, 0, 0, c.width, c.height);
+  bmp.close?.();
+  const blob = await new Promise((res) => c.toBlob(res, 'image/jpeg', 0.82));
+  return blob && blob.size < file.size ? blob : null;
+}
+const stamp = () => { const d = new Date(), p = (n) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}`; };
+async function sendFile(file) {
+  if (!file || needKey()) return;
+  const btns = [$('btnPhoto'), $('btnFile')];
+  btns.forEach((b) => { b.disabled = true; });
+  $('fileBusy').textContent = 'Đang gửi ' + (file.name || 'tệp') + '…';
+  try {
+    let blob = file, name = file.name || 'tep', kind = 'file';
+    if (file.type.startsWith('image/')) {
+      kind = 'img';
+      const small = await shrinkPhoto(file).catch(() => null);
+      if (small) { blob = small; name = `anh-${stamp()}.jpg`; }
+      else if (!/\.(jpe?g|png|gif|webp)$/i.test(name)) kind = 'file';   // e.g. HEIC the browser cannot draw
+    }
+    if (blob.size > FILE_MAX) throw new Error(`Tệp quá lớn (${kb(blob.size)}, tối đa 10 MB)`);
+    const buf = await blob.arrayBuffer();
+    const qs = `kind=${kind}&size=${buf.byteLength}&speak=${$('speak').checked ? 1 : 0}&dev=${encodeURIComponent(DEV)}`;
+    const res = await fetch('/api/file?' + qs, {
+      method: 'POST', credentials: 'same-origin',
+      headers: { 'content-type': 'application/octet-stream', 'x-name': encodeURIComponent(await KT.encText(name)) },
+      body: await KT.encBlob(buf),
+    });
+    if (!res.ok) throw new Error((await res.json().catch(() => ({}))).error || 'Gửi không được (' + res.status + ')');
+    await poll(); scrollEnd();
+  } catch (e) { alertBox(e.message); }
+  $('fileBusy').textContent = '';
+  btns.forEach((b) => { b.disabled = false; });
+}
+$('btnPhoto').onclick = () => $('inPhoto').click();
+$('btnFile').onclick = () => $('inFile').click();
+for (const id of ['inPhoto', 'inFile']) $(id).onchange = (e) => { const f = e.target.files[0]; e.target.value = ''; sendFile(f); };
+
 const SHOTURL = new Map(); // screenshot id → blob URL of the decrypted JPEG
 async function shotUrl(id) {
   if (SHOTURL.has(id)) return SHOTURL.get(id);
@@ -327,7 +419,13 @@ function renderChat(fresh) {
     const voice = x.audio && (VURL.has(x.audio)
       ? `<audio controls src="${VURL.get(x.audio)}"></audio>`
       : `<button class="vplay" data-voice="${esc(x.audio)}">▶ Nghe</button>`);
-    const body = x.audio ? voice + (x.body ? `<div class="tr">“${esc(x.body)}”</div>` : '') : esc(x.body);
+    const file = x.file && (x.file_kind === 'img'
+      ? (FURL.has(x.file)
+        ? `<img class="fimg" src="${FURL.get(x.file)}" data-view data-name="${esc(x.file_name)}" alt="${esc(x.file_name)}">`
+        : `<span class="vplay" data-fimg="${esc(x.file)}" data-name="${esc(x.file_name)}">📷 đang tải ảnh…</span>`)
+      : `<button class="vplay" data-file="${esc(x.file)}" data-name="${esc(x.file_name)}">📎 ${esc(x.file_name)}${x.file_size ? ' · ' + kb(x.file_size) : ''}</button>`);
+    const body = x.audio ? voice + (x.body ? `<div class="tr">“${esc(x.body)}”</div>` : '')
+      : file ? file + (x.body ? `<div>${esc(x.body)}</div>` : '') : esc(x.body);
     const open = S.keyFp && x.sender !== 'he' && !x.sealed && !x.audio ? ' · 🔓 không mã hoá' : '';
     const len = x.audio && x.audio_ms ? ` · 🎤 ${Math.round(x.audio_ms / 1000)}s` : x.audio ? ' · 🎤' : '';
     const who = (DEV === 'all' && S.devices.length > 1 ? `<span class="who">${parent ? '→ ' : ''}${esc(devName(x.device))}</span> · ` : '')
@@ -338,6 +436,7 @@ function renderChat(fresh) {
   const box = $('msgs');
   const playing = [...box.querySelectorAll('audio')].some((a) => !a.paused);
   if (html !== box.dataset.html && !playing) { box.innerHTML = html; box.dataset.html = html; }
+  loadImages(box);
   if (atEnd || fresh) scrollEnd();
 }
 async function send() {

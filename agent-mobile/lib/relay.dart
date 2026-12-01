@@ -46,16 +46,18 @@ class Relay {
   );
 
   Future<Uint8List> bytes(String path) async {
-    final r = await _c.get(_u(path), headers: _h).timeout(const Duration(seconds: 60));
+    final r = await _c.get(_u(path), headers: _h).timeout(const Duration(seconds: 120));
     if (r.statusCode != 200) throw RelayError(r.statusCode, 'HTTP ${r.statusCode}');
     return r.bodyBytes;
   }
 
-  Future<Map<String, dynamic>> postBytes(String path, Uint8List data, String type) async =>
-      _json(await _c.post(_u(path), headers: {..._h, 'content-type': type}, body: data).timeout(const Duration(seconds: 90)));
+  Future<Map<String, dynamic>> postBytes(String path, Uint8List data, String type, {Map<String, String> extra = const {}}) async =>
+      _json(
+        await _c.post(_u(path), headers: {..._h, 'content-type': type, ...extra}, body: data).timeout(const Duration(seconds: 120)),
+      );
 
   Future<Map<String, dynamic>> put(String path, Uint8List data, String type, {Map<String, String> extra = const {}}) async =>
       _json(
-        await _c.put(_u(path), headers: {..._h, 'content-type': type, ...extra}, body: data).timeout(const Duration(seconds: 90)),
+        await _c.put(_u(path), headers: {..._h, 'content-type': type, ...extra}, body: data).timeout(const Duration(seconds: 120)),
       );
 }

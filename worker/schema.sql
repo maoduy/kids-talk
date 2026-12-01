@@ -6,6 +6,10 @@ CREATE TABLE IF NOT EXISTS messages (
   speak INTEGER NOT NULL DEFAULT 1,
   audio TEXT,                      -- KV key voice:<audio> (WAV), NULL for text messages
   audio_ms INTEGER,
+  file TEXT,                       -- KV key file:<file> (a photo or a file, encrypted like voice), NULL otherwise
+  file_name TEXT,                  -- its name ("e1:…" with the family key)
+  file_kind TEXT,                  -- 'img' | 'file'
+  file_size INTEGER,               -- bytes before encryption
   repeat_play INTEGER NOT NULL DEFAULT 0,  -- 1: the laptop repeats it (10 s apart, max 1 h) until the child stops it
   cid TEXT UNIQUE,                 -- client id for idempotent agent uploads
   created_at INTEGER NOT NULL,

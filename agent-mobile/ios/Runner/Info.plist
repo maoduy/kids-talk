@@ -29,7 +29,9 @@
 	<key>NSMicrophoneUsageDescription</key>
 	<string>Để con gọi điện và gửi tin nhắn thoại cho bố mẹ</string>
 	<key>NSCameraUsageDescription</key>
-	<string>Để quét mã QR ghép điện thoại, và để gọi video khi bạn bấm bật camera</string>
+	<string>Để quét mã QR ghép điện thoại, chụp ảnh gửi trong tin nhắn, và gọi video khi bạn bấm bật camera</string>
+	<key>NSPhotoLibraryUsageDescription</key>
+	<string>Để chọn ảnh gửi trong tin nhắn</string>
 	<key>UIBackgroundModes</key>
 	<array>
 		<string>voip</string>

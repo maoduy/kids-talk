@@ -38,6 +38,7 @@ class ParentApi {
       final p = await _open(m['body'] as String?);
       m['unread'] = p == null;
       m['body'] = p ?? unreadText;
+      if (m['file'] != null) m['file_name'] = await _open(m['file_name'] as String?) ?? '🔒 tệp';
     }
     for (final t in j['tasks'] as List) {
       t['title'] = await _open(t['title'] as String?) ?? '🔒 (không đọc được)';
@@ -74,6 +75,17 @@ class ParentApi {
 
   /// A voice clip (decrypted WAV bytes) or null.
   Future<Uint8List?> voiceBytes(String key) async => e2e.decBlob(await relay.bytes('/api/voice/$key'), fromParent: false);
+
+  /// A photo or file to one child ('all': every child). The name is encrypted like a message.
+  Future<void> file(Uint8List data, String name, String kind, {required String dev}) async => relay.postBytes(
+    '/api/file?dev=${Uri.encodeComponent(dev)}&kind=$kind&size=${data.length}',
+    await e2e.encBlob(data),
+    'application/octet-stream',
+    extra: {'x-name': Uri.encodeComponent(await e2e.encText(name))},
+  );
+
+  /// A file's plain bytes, or null (unreadable).
+  Future<Uint8List?> fileBytes(String key) async => e2e.decBlob(await relay.bytes('/api/file/$key'), fromParent: false);
 
   Future<Uint8List?> shotBytes(int id) async => e2e.decBlob(await relay.bytes('/api/shot/$id'), fromParent: false);
 

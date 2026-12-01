@@ -36,6 +36,8 @@ import type { Hub } from './hub';
 const SESSION_DAYS = 180;
 const VOICE_DAYS = 30;
 const VOICE_MAX = 8_000_000;
+const FILE_MAX = 10_000_000;        // a photo or a file in a message (bytes before encryption)
+const FILE_OVERHEAD = 64;           // "KT1" | iv | GCM tag
 const enc = new TextEncoder();
 
 // ---------- helpers ----------
@@ -160,6 +162,32 @@ async function getVoice(env: Env, key: string): Promise<Response> {
   if (!buf) return bad('Ghi âm đã hết hạn', 404);
   return new Response(buf, { headers: { 'content-type': 'audio/wav', 'cache-control': 'private, max-age=86400' } });
 }
+
+// ---------- photos and files in messages (KV like voice; encrypted with the family key when there is one) ----------
+type FileIn = { buf: ArrayBuffer; name: string; kind: 'img' | 'file'; size: number };
+// The body is the (encrypted) bytes; the name comes in x-name (URI-encoded, "e1:…" with the key), kind and size in the query.
+async function readFile(req: Request, keyFp: string | null): Promise<FileIn | Response> {
+  const qs = new URL(req.url).searchParams;
+  const len = Number(req.headers.get('content-length') || 0);
+  if (len > FILE_MAX + FILE_OVERHEAD) return bad('Tệp quá lớn (tối đa 10 MB)', 413);
+  const buf = await req.arrayBuffer();
+  if (!buf.byteLength) return bad('Tệp trống');
+  if (buf.byteLength > FILE_MAX + FILE_OVERHEAD) return bad('Tệp quá lớn (tối đa 10 MB)', 413);
+  let name = '';
+  try { name = decodeURIComponent(req.headers.get('x-name') || '').trim(); } catch { return bad('Tên tệp?'); }
+  if (!name) return bad('Thiếu tên tệp');
+  if (name.length > 1000) return bad('Tên tệp quá dài');
+  if (keyFp && (!isEnc(name) || new TextDecoder().decode(new Uint8Array(buf, 0, 3)) !== 'KT1')) return bad(NEED_KEY, 409);
+  const kind = qs.get('kind') === 'img' ? 'img' : 'file';
+  const size = Math.max(0, Math.min(FILE_MAX, Number(qs.get('size')) || buf.byteLength));
+  return { buf, name, kind, size };
+}
+async function getFile(env: Env, key: string): Promise<Response> {
+  const buf = /^[\w-]{4,64}$/.test(key) ? await env.KV.get(`file:${key}`, 'arrayBuffer') : null;
+  if (!buf) return bad('Tệp đã hết hạn', 404);
+  return new Response(buf, { headers: { 'content-type': 'application/octet-stream', 'cache-control': 'private, max-age=86400' } });
+}
+const fileWhat = (kind: string) => (kind === 'img' ? '📷 ảnh' : '📎 tệp');
 
 // ---------- Web Push (no payload: the service worker fetches /api/notify-preview) ----------
 async function vapidJwt(env: Env, aud: string): Promise<string> {
@@ -593,7 +621,7 @@ async function handleApi(req: Request, env: Env, ctx: ExecutionContext, path: st
   const who = sess.who;
   const now = Date.now();
   const body: any =
-    req.method === 'POST' && path !== '/api/voice' ? await req.json().catch(() => ({})) : {};
+    req.method === 'POST' && path !== '/api/voice' && path !== '/api/file' ? await req.json().catch(() => ({})) : {};
   const keyFp = await kvGet<string>(env, 'key_fp');
 
   if (path === '/api/state' && req.method === 'GET') {
@@ -716,6 +744,30 @@ async function handleApi(req: Request, env: Env, ctx: ExecutionContext, path: st
   }
   const vm = path.match(/^\/api\/voice\/([\w-]+)$/);
   if (vm && req.method === 'GET') return getVoice(env, vm[1]);
+
+  if (path === '/api/file' && req.method === 'POST') {
+    const f = await readFile(req, keyFp);
+    if (f instanceof Response) return f;
+    const qs = new URL(req.url).searchParams;
+    const to = await pickDevices(env, qs.get('dev'));
+    if (!to.length) return bad('Chưa chọn máy');
+    const key = randomId(12);
+    await env.KV.put(`file:${key}`, f.buf, { expirationTtl: VOICE_DAYS * 86400 });
+    const ids = [];
+    for (const d of to) {
+      const r = await env.DB.prepare(
+        'INSERT INTO messages(sender,body,speak,file,file_name,file_kind,file_size,created_at,device) VALUES(?,?,?,?,?,?,?,?,?) RETURNING id',
+      )
+        .bind(who, '', qs.get('speak') === '0' ? 0 : 1, key, f.name, f.kind, f.size, now, d.id)
+        .first<{ id: number }>();
+      ids.push(r?.id);
+      await bump(env, d.id);
+      ctx.waitUntil(pushPhone(env, d.id, 'alert', alertPush(`${WHO_NAME[who]} gửi ${fileWhat(f.kind)}`, 'Mở ứng dụng để xem')));
+    }
+    return json({ ok: true, id: ids[0], ids });
+  }
+  const fm = path.match(/^\/api\/file\/([\w-]+)$/);
+  if (fm && req.method === 'GET') return getFile(env, fm[1]);
 
   if (path === '/api/task' && req.method === 'POST') {
     const title = String(body.title || '').trim().slice(0, 2000);
@@ -1247,6 +1299,28 @@ async function handleAgent(req: Request, env: Env, ctx: ExecutionContext, path: 
   }
   const av = path.match(/^\/agent\/voice\/([\w-]+)$/);
   if (av && req.method === 'GET') return getVoice(env, av[1]);
+
+  if (path === '/agent/file' && req.method === 'PUT') {
+    const qs = new URL(req.url).searchParams;
+    const cid = String(qs.get('cid') || '');
+    if (!/^[\w-]{4,40}$/.test(cid)) return bad('cid?');
+    const dup = await env.DB.prepare('SELECT id FROM messages WHERE cid=? AND device=?').bind(cid, D).first<{ id: number }>();
+    if (dup) return json({ ok: true, id: dup.id });
+    const f = await readFile(req, await kvGet<string>(env, 'key_fp'));
+    if (f instanceof Response) return f;
+    const key = `c-${cid}`;
+    await env.KV.put(`file:${key}`, f.buf, { expirationTtl: VOICE_DAYS * 86400 });
+    const at = Math.min(Number(qs.get('at')) || now, now);
+    const r = await env.DB.prepare(
+      'INSERT OR IGNORE INTO messages(sender,body,speak,file,file_name,file_kind,file_size,cid,created_at,device) VALUES(?,?,0,?,?,?,?,?,?,?) RETURNING id',
+    )
+      .bind('con', '', key, f.name, f.kind, f.size, cid, at, D)
+      .first<{ id: number }>();
+    if (r) ctx.waitUntil(notifyParent(env, `${dev.name} gửi ${fileWhat(f.kind)}`, 'Mở để xem'));
+    return json({ ok: true, id: r?.id });
+  }
+  const af = path.match(/^\/agent\/file\/([\w-]+)$/);
+  if (af && req.method === 'GET') return getFile(env, af[1]);
 
   const shot = path.match(/^\/agent\/shot\/(\d+)$/);
   if (shot && req.method === 'PUT') {

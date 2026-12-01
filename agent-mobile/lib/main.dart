@@ -23,6 +23,7 @@ import 'agent.dart';
 import 'call.dart';
 import 'config.dart';
 import 'e2e.dart';
+import 'files.dart';
 import 'notify.dart';
 import 'parent/home.dart';
 import 'parent/watch.dart';
@@ -638,6 +639,43 @@ class _ChatPageState extends State<ChatPage> {
     _player.onPlayerComplete.first.then((_) => mounted ? setState(() => _playing = null) : null);
   }
 
+  Future<void> _attach() async {
+    try {
+      final f = await pickAttachment(context);
+      if (f == null) return;
+      // The agent (another isolate on Android) uploads it from the app's folder, also after a restart.
+      final dir = (await getApplicationSupportDirectory()).path;
+      final p = '$dir/out/${DateTime.now().millisecondsSinceEpoch}-${safeName(f.name)}';
+      await File(p).parent.create(recursive: true);
+      await File(p).writeAsBytes(f.bytes, flush: true);
+      toAgent({'cmd': 'file', 'path': p, 'name': f.name, 'kind': f.kind, 'size': f.bytes.length});
+    } catch (e) {
+      if (mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('${e is Exception ? e.toString().replaceFirst('Exception: ', '') : e}')));
+    }
+  }
+
+  Widget _file(Map m) {
+    final local = m['local_file'] as String?;
+    final key = m['file'] as String?;
+    final err = m['file_error'] as String?;
+    final view = FileView(
+      key: ValueKey(local ?? key),
+      kind: m['file_kind'] == 'img' ? 'img' : 'file',
+      name: (m['file_name'] as String?) ?? 'tep',
+      size: m['file_size'] as int?,
+      note: err != null ? '⚠ Không gửi được: $err' : null,
+      load: () async => local ?? await fetchFile(_relay, _e2e, (await getApplicationSupportDirectory()).path, key!, m['file_name']),
+    );
+    if (err == null) return view;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        view,
+        TextButton(onPressed: () => toAgent({'cmd': 'file_drop', 'cid': m['cid']}), child: const Text('Xoá')),
+      ],
+    );
+  }
+
   Widget _bubble(Map m) {
     final me = m['sender'] == 'con';
     final he = m['sender'] == 'he';
@@ -677,8 +715,9 @@ class _ChatPageState extends State<ChatPage> {
                 icon: Icon(_playing == (m['audio'] ?? m['local_audio']) ? Icons.stop : Icons.play_arrow),
                 label: Text('🎤 ${((m['audio_ms'] ?? 0) as num) ~/ 1000} giây'),
               ),
+            if (m['file'] != null || m['local_file'] != null) _file(m),
             if ((m['body'] as String?)?.isNotEmpty == true) Text(m['body'], style: const TextStyle(fontSize: 17)),
-            Text('$time${m['pending'] == true ? ' · đang gửi' : ''}', style: const TextStyle(fontSize: 11, color: Colors.grey)),
+            Text('$time${m['pending'] == true && m['file_error'] == null ? ' · đang gửi' : ''}', style: const TextStyle(fontSize: 11, color: Colors.grey)),
           ],
         ),
       ),
@@ -738,7 +777,11 @@ class _ChatPageState extends State<ChatPage> {
                           controller: _text,
                           minLines: 1,
                           maxLines: 4,
-                          decoration: const InputDecoration(hintText: 'Nhắn bố mẹ…', border: OutlineInputBorder()),
+                          decoration: InputDecoration(
+                            hintText: 'Nhắn bố mẹ…',
+                            border: const OutlineInputBorder(),
+                            suffixIcon: IconButton(tooltip: 'Gửi ảnh, tệp', icon: const Icon(Icons.attach_file), onPressed: _attach),
+                          ),
                         ),
                 ),
                 const SizedBox(width: 6),

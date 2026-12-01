@@ -15,6 +15,7 @@ import datetime as dt
 import hashlib
 import http.server
 import json
+import mimetypes
 import math
 import os
 import queue
@@ -163,10 +164,22 @@ def open_message(m):
     parent = m.get('sender') in ('bo', 'me')
     body = open_text(m.get('body') or '', parent)
     if body is None:
-        m.update(body=UNSEALED, speak=0, repeat_play=0, audio=None)
+        m.update(body=UNSEALED, speak=0, repeat_play=0, audio=None, file=None)
     else:
         m['body'] = body
+    if m.get('file'):
+        name = open_text(m.get('file_name') or '', parent)
+        if name is None:
+            m.update(body=UNSEALED, speak=0, file=None)
+        else:
+            m['file_name'] = safe_name(name)
     return m
+
+
+def safe_name(name):
+    """A file name to show and to save under: no folders, no control or reserved characters."""
+    name = re.sub(r'[\x00-\x1f/\\:*?"<>|]', '_', str(name or '')).strip().lstrip('.')[:120]
+    return name or 'tep'
 
 
 def open_task(t):
@@ -593,8 +606,16 @@ def service_main():
         CREATE TABLE IF NOT EXISTS recent(at INTEGER, app TEXT, title TEXT);
         CREATE TABLE IF NOT EXISTS reminded(task_id TEXT, due_at INTEGER, PRIMARY KEY(task_id, due_at));
         CREATE TABLE IF NOT EXISTS voice_out(cid TEXT PRIMARY KEY, path TEXT, ms INTEGER, at INTEGER);
+        CREATE TABLE IF NOT EXISTS file_out(cid TEXT PRIMARY KEY, name TEXT, kind TEXT, size INTEGER, at INTEGER);
         ''')
+        _cols = {r[1] for r in db.execute('PRAGMA table_info(messages)')}
+        for _c, _t in (('file', 'TEXT'), ('file_name', 'TEXT'), ('file_kind', 'TEXT'), ('file_size', 'INTEGER')):
+            if _c not in _cols:
+                db.execute(f'ALTER TABLE messages ADD COLUMN {_c} {_t}')
     os.makedirs(os.path.join(DATA, 'voice-out'), exist_ok=True)
+    FILE_DIR = os.path.join(DATA, 'files')   # photos and files, both ways; only this service reads them (local UI)
+    FILE_MAX = 10_000_000
+    os.makedirs(FILE_DIR, exist_ok=True)
 
     def meta(k, default=None):
         r = q1('SELECT v FROM meta WHERE k=?', k)
@@ -614,15 +635,15 @@ def service_main():
         return cid
 
     # ------------------------------------------------------------ relay
-    def relay(method, path, body=None, timeout=15, raw=None, ctype='application/json'):
+    def relay(method, path, body=None, timeout=15, raw=None, ctype='application/json', headers=None, binary=False):
         data = raw if raw is not None else (None if body is None else json.dumps(body).encode())
         req = urllib.request.Request(URL + path, data=data, method=method,
                                      headers={'Authorization': f'Bearer {TOKEN}', 'content-type': ctype,
-                                              'user-agent': 'kids-talk-win/' + VERSION})
+                                              'user-agent': 'kids-talk-win/' + VERSION, **(headers or {})})
         try:
             with urllib.request.urlopen(req, timeout=timeout) as r:
                 b = r.read()
-                return r.status, (json.loads(b) if b[:1] in (b'{', b'[') else b)
+                return r.status, (b if binary else json.loads(b) if b[:1] in (b'{', b'[') else b)
         except urllib.error.HTTPError as e:
             try:
                 return e.code, json.loads(e.read())
@@ -887,6 +908,82 @@ def service_main():
         os.replace(p + '.tmp', p)
         return p
 
+    # ------------------------------------------------------------ photos and files
+    def file_local(key):
+        """Local copy of a message's photo or file (downloaded once and decrypted). None on failure."""
+        if not re.fullmatch(r'[\w-]{4,64}', key or ''):
+            return None
+        p = os.path.join(FILE_DIR, key)
+        if os.path.exists(p):
+            return p
+        try:
+            st, data = relay('GET', f'/agent/file/{key}', timeout=120, binary=True)
+        except Exception as e:  # noqa: BLE001
+            log('file get failed', key, repr(e))
+            return None
+        if st != 200:
+            log('file get failed', key, st)
+            return None
+        data = dec_blob(data, from_parent=not key.startswith('c-'))
+        if data is None:
+            log('file refused (not encrypted with the family key)', key)
+            return None
+        with open(p + '.tmp', 'wb') as f:
+            f.write(data)
+        os.replace(p + '.tmp', p)
+        return p
+
+    def file_name_of(key):
+        r = q1('SELECT file_name n FROM messages WHERE file=?', key)
+        if not r and key.startswith('c-'):
+            r = q1('SELECT name n FROM file_out WHERE cid=?', key[2:])
+        return safe_name(r['n'] if r else key)
+
+    def add_kid_file(data, name, kind):
+        """The child sends a photo or a file: kept here, uploaded by the syncer (retried while offline)."""
+        cid = 'f' + secrets.token_urlsafe(10)
+        with open(os.path.join(FILE_DIR, 'c-' + cid), 'wb') as f:
+            f.write(data)
+        q('INSERT INTO file_out(cid,name,kind,size,at) VALUES(?,?,?,?,?)', cid, safe_name(name),
+          'img' if kind == 'img' else 'file', len(data), now_ms())
+        stop_repeat('answered')
+        WAKE.set()
+
+    def upload_files():
+        for r in q('SELECT * FROM file_out ORDER BY at LIMIT 3'):
+            try:
+                data = open(os.path.join(FILE_DIR, 'c-' + r['cid']), 'rb').read()
+            except OSError:
+                q('DELETE FROM file_out WHERE cid=?', r['cid'])
+                continue
+            qs = urllib.parse.urlencode({'cid': r['cid'], 'kind': r['kind'], 'size': r['size'], 'at': r['at']})
+            try:
+                st, j = relay('PUT', f'/agent/file?{qs}', raw=enc_blob(data), ctype='application/octet-stream', timeout=180,
+                              headers={'x-name': urllib.parse.quote(enc_text(r['name']), safe='')})
+            except Exception as e:  # noqa: BLE001
+                log('file upload failed', repr(e))
+                return
+            if st != 200:
+                log('file upload http', st)
+                if 400 <= st < 500 and st not in (401, 408, 429):
+                    q('DELETE FROM file_out WHERE cid=?', r['cid'])   # rejected for good
+                    enqueue({'op': 'msg', 'sender': 'he', 'text': f"Máy con không gửi được tệp {r['name']} (lỗi {st})"})
+                continue
+            # The local copy stays: the chat shows it under the relay's key c-<cid> once the message syncs back.
+            q('DELETE FROM file_out WHERE cid=?', r['cid'])
+            log('file sent', r['kind'], r['size'])
+
+    def prune_files():
+        old = time.time() - 30 * 86400
+        pending = {'c-' + r['cid'] for r in q('SELECT cid FROM file_out')}
+        for f in os.listdir(FILE_DIR):
+            p = os.path.join(FILE_DIR, f)
+            if f not in pending and os.path.getmtime(p) < old:
+                try:
+                    os.unlink(p)
+                except OSError:
+                    pass
+
     # ------------------------------------------------------------ messages read aloud
     SAY = queue.Queue()
     QUICK = {'ok': 'Dạ, con nghe rồi ạ', 'later': 'Con xin 5 phút nữa ạ'}
@@ -993,9 +1090,26 @@ def service_main():
 
     def announcer():
         while True:
-            kind, text, msg_id, audio, repeat, sender = SAY.get()
+            kind, text, msg_id, audio, repeat, sender, *more = SAY.get()
+            fkind = more[0] if more else None
             name = PARENT.get(sender, 'Bố')
             try:
+                if fkind:   # a photo or a file: tell him, he looks at it in the chat window
+                    what = 'một tấm ảnh' if fkind == 'img' else 'một tệp'
+                    speech = tts(f'{name} gửi {what}' + (f': {text}' if text else ', con mở chương trình nhắn tin để xem'),
+                                 'say-file.wav')
+                    if kind == 'logon':
+                        sys_play([chime(), speech])
+                        continue
+                    if not helper_alive():
+                        continue
+                    if kind in ('msg', 'quiet'):
+                        to_helper(kind='notify', title=f'{name} gửi ' + ('📷 ảnh' if fkind == 'img' else '📎 tệp'),
+                                  body=text or 'Mở chương trình nhắn tin để xem', msg_id=msg_id,
+                                  buttons=[['open', 'Mở xem'], ['ok', QUICK['ok']]])
+                    if kind == 'msg':
+                        play_wait([chime(), speech])
+                    continue
                 if kind == 'logon':
                     clip = voice_file(audio) if audio else None
                     speech = clip or tts(f'{name} nhắn: ' + (text or f'{name.lower()} gửi tin nhắn thoại'), 'say-logon.wav')
@@ -1237,6 +1351,7 @@ def service_main():
                     last_prune = time.time()
                     q('DELETE FROM activity WHERE day<?', (dt.date.today() - dt.timedelta(days=30)).isoformat())
                     q('DELETE FROM recent WHERE at<?', now_ms() - 2 * 86400_000)
+                    prune_files()
             except Exception:  # noqa: BLE001
                 log('sample failed', traceback.format_exc())
             time.sleep(SAMPLE_EVERY)
@@ -1295,6 +1410,7 @@ def service_main():
 
     def sync_once(force=True):
         upload_voices()
+        upload_files()
         ops = [seal_op(json.loads(r['op'])) for r in q('SELECT op FROM outbox ORDER BY at LIMIT 100')]
         apps, total, recent = summary()
         want, until, why, _, _ = lock_target()
@@ -1326,10 +1442,11 @@ def service_main():
         fresh = []
         for m in res.get('messages', []):
             old = q1('SELECT read_at FROM messages WHERE id=?', m['id'])
-            q('INSERT OR REPLACE INTO messages(id,sender,body,speak,created_at,delivered_at,read_at,audio,audio_ms,repeat_play) '
-              'VALUES(?,?,?,?,?,?,?,?,?,?)', m['id'], m['sender'], m['body'], m['speak'], m['created_at'], m['delivered_at'],
+            q('INSERT OR REPLACE INTO messages(id,sender,body,speak,created_at,delivered_at,read_at,audio,audio_ms,repeat_play,'
+              'file,file_name,file_kind,file_size) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+              m['id'], m['sender'], m['body'], m['speak'], m['created_at'], m['delivered_at'],
               (old['read_at'] if old and old['read_at'] else m['read_at']), m.get('audio'), m.get('audio_ms'),
-              m.get('repeat_play') or 0)
+              m.get('repeat_play') or 0, m.get('file'), m.get('file_name'), m.get('file_kind'), m.get('file_size'))
             msg_since = max(msg_since, m['id'])
             if m['sender'] in PARENT and not m['delivered_at']:
                 fresh.append(m)
@@ -1345,7 +1462,8 @@ def service_main():
             for m in loud:
                 if m['id'] not in LOGON_SAID:
                     LOGON_SAID.add(m['id'])
-                    SAY.put(('logon', m['body'], m['id'], m.get('audio'), bool(m.get('repeat_play')), m['sender']))
+                    SAY.put(('logon', m['body'], m['id'], m.get('audio'), bool(m.get('repeat_play')), m['sender'],
+                             m.get('file_kind') if m.get('file') else None))
             if loud:
                 enqueue({'op': 'delivered', 'upto': loud[-1]['id']})
             if len(loud) < len(fresh):
@@ -1353,7 +1471,7 @@ def service_main():
         elif fresh:
             for m in fresh[-3:]:
                 SAY.put(('msg' if m['speak'] else 'quiet', m['body'], m['id'], m.get('audio'), bool(m.get('repeat_play')),
-                         m['sender']))
+                         m['sender'], m.get('file_kind') if m.get('file') else None))
             enqueue({'op': 'delivered', 'upto': fresh[-1]['id']})
         set_meta('msg_since', msg_since)
         q('DELETE FROM tasks')
@@ -1441,6 +1559,9 @@ def service_main():
         for r in q('SELECT * FROM voice_out ORDER BY at'):
             msgs.append({'id': None, 'sender': 'con', 'body': '', 'audio': 'c-' + r['cid'], 'audio_ms': r['ms'],
                          'created_at': r['at'], 'pending': True})
+        for r in q('SELECT * FROM file_out ORDER BY at'):
+            msgs.append({'id': None, 'sender': 'con', 'body': '', 'file': 'c-' + r['cid'], 'file_name': r['name'],
+                         'file_kind': r['kind'], 'file_size': r['size'], 'created_at': r['at'], 'pending': True})
         rp = ({'id': REPEAT['id'], 'body': REPEAT['body'], 'n': REPEAT['n'], 'name': REPEAT.get('name', 'Bố')}
               if REPEAT.get('stop') else None)
         return {'messages': msgs, 'repeat': rp, 'tasks': local_tasks(), 'online': time.time() - meta('last_ok', 0) < 30,
@@ -1481,6 +1602,15 @@ def service_main():
             if m:
                 f = voice_file(m.group(1))
                 return self.send(200, open(f, 'rb').read(), 'audio/wav') if f else self.send(404, {'error': 'voice'})
+            m = re.fullmatch(r'/file/([\w-]{4,64})', p)
+            if m:
+                f = file_local(m.group(1))
+                if not f:
+                    return self.send(404, {'error': 'Không tải được tệp'})
+                ctype = mimetypes.guess_type(file_name_of(m.group(1)))[0] or 'application/octet-stream'
+                # Only photos show inside the page; anything else is a download (never rendered as a page here).
+                return self.send(200, open(f, 'rb').read(), ctype if ctype.startswith('image/') and ctype != 'image/svg+xml'
+                                 else 'application/octet-stream')
             if p.startswith('/api/call/'):
                 return self.send(*call_ui(p, {}))
             if p == '/api/state':
@@ -1499,6 +1629,15 @@ def service_main():
                     return self.send(400, {'error': 'size'})
                 save_answer(self.rfile.read(n), int(self.headers.get('x-ms') or 0))
                 return self.send(200, {'ok': True})
+            if p == '/api/file':
+                if self.headers.get('x-bo') != '1':
+                    return self.send(403, {'error': 'forbidden'})
+                n = int(self.headers.get('content-length') or 0)
+                if not 0 < n <= FILE_MAX:
+                    return self.send(413, {'error': 'Tệp quá lớn (tối đa 10 MB)' if n else 'Tệp trống'})
+                add_kid_file(self.rfile.read(n), urllib.parse.unquote(self.headers.get('x-name') or '') or 'tep',
+                             self.headers.get('x-kind'))
+                return self.send(200, ui_state())
             try:
                 b = self.body()
             except ValueError:

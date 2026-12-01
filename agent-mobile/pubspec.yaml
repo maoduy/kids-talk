@@ -50,6 +50,9 @@ dependencies:
   kt_device:
     path: packages/kt_device
   qr_flutter: ^4.1.0
+  image_picker: ^1.2.4
+  file_picker: ^13.4.1
+  open_filex: ^5.0.0
 
 dev_dependencies:
   flutter_test:

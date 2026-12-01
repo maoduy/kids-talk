@@ -76,9 +76,19 @@ class ParentWatch {
       for (final m in msgs.length > 5 ? msgs.sublist(msgs.length - 5) : msgs) {
         if (parentLabel.containsKey(m['sender'])) continue;
         final name = names[m['device']] ?? 'Con';
-        final title = m['sender'] == 'he' ? 'Máy của $name' : (m['audio'] != null ? '$name trả lời 🎤' : '$name nhắn');
-        final body = m['audio'] != null && (m['body'] as String? ?? '').isEmpty
+        final img = m['file'] != null && m['file_kind'] == 'img';
+        final title = m['sender'] == 'he'
+            ? 'Máy của $name'
+            : m['audio'] != null
+            ? '$name trả lời 🎤'
+            : m['file'] != null
+            ? '$name gửi ${img ? 'ảnh 📷' : 'tệp 📎'}'
+            : '$name nhắn';
+        final empty = (m['body'] as String? ?? '').isEmpty;
+        final body = m['audio'] != null && empty
             ? 'Tin nhắn thoại, mở để nghe'
+            : m['file'] != null && empty
+            ? (img ? 'Mở để xem ảnh' : '${m['file_name'] ?? 'Tệp'}, mở để xem')
             : m['body'] as String;
         await notes.note(1000 + (m['id'] as int) % 50000, title, body);
       }

@@ -49,6 +49,14 @@ button.pri{border:0;border-radius:10px;padding:9px 14px;background:var(--pri);co
 .calls{display:flex;gap:6px;margin-left:8px}
 .call{border:0;border-radius:10px;padding:6px 12px;background:#1a7f37;color:#fff;font-size:14px;cursor:pointer}
 #net{margin-left:auto}
+button.sec{border:1px solid var(--line);border-radius:10px;padding:9px 11px;background:var(--bg);color:var(--ink);font-size:16px;cursor:pointer}
+button:disabled{opacity:.5}
+.fimg{display:block;max-width:260px;max-height:320px;border-radius:10px;margin:2px 0;cursor:zoom-in}
+.m a.file{color:inherit;font-weight:600}
+.over2{position:fixed;inset:0;z-index:9;background:rgba(0,0,0,.9);display:flex;flex-direction:column;align-items:center;justify-content:center;gap:12px}
+.over2[hidden]{display:none}
+.over2 img,.over2 video{max-width:96vw;max-height:80vh;border-radius:8px}
+.over2 .row{display:flex;gap:10px}
 </style>
 </head>
 <body>
@@ -61,8 +69,15 @@ button.pri{border:0;border-radius:10px;padding:9px 14px;background:var(--pri);co
     <button data-q="Con xin 5 phút nữa ạ">Con xin 5 phút nữa ạ</button>
     <button data-q="Con làm xong rồi ạ">Con làm xong rồi ạ</button>
   </div>
-  <form id="msgForm"><input id="txt" placeholder="Trả lời bố…" autocomplete="off"><button class="pri">Gửi</button></form>
+  <form id="msgForm"><input id="txt" placeholder="Trả lời bố…" autocomplete="off">
+    <button type="button" class="sec" id="btnCam" title="Chụp ảnh bằng camera">📷</button>
+    <button type="button" class="sec" id="btnFile" title="Gửi ảnh hoặc tệp (tối đa 10 MB)">📎</button>
+    <input type="file" id="inFile" hidden>
+    <button class="pri">Gửi</button></form>
 </section>
+<div id="cam" class="over2" hidden><video id="camV" autoplay playsinline muted></video>
+  <div class="row"><button class="pri" id="camShot">📸 Chụp và gửi</button><button class="sec" id="camNo">Huỷ</button></div></div>
+<div id="view" class="over2" hidden><img id="viewImg" alt=""><div class="row"><a id="viewSave" download><button class="sec">⬇ Lưu ảnh</button></a><button class="sec" id="viewNo">Đóng</button></div></div>
 <section>
   <h2>✅ Việc cần làm <span id="cnt"></span></h2>
   <div id="tasks"></div>
@@ -103,9 +118,12 @@ function render() {
     const parent = m.sender === 'bo' || m.sender === 'me';
     const unread = parent && !m.read_at;
     const who = m.sender === 'bo' ? 'Bố · ' : m.sender === 'me' ? 'Mẹ · ' : '';
+    const file = m.file && (m.file_kind === 'img'
+      ? `<img class="fimg" src="/file/${esc(m.file)}" data-name="${esc(m.file_name)}" alt="${esc(m.file_name)}">`
+      : `<a class="file" href="/file/${esc(m.file)}" download="${esc(m.file_name)}">📎 ${esc(m.file_name)}</a>${m.file_size ? ' · ' + kb(m.file_size) : ''}`);
     const body = m.audio
       ? `<audio controls preload="none" src="/voice/${esc(m.audio)}"></audio>${m.body ? `<div class="tr">“${esc(m.body)}”</div>` : ''}`
-      : esc(m.body);
+      : file ? file + (m.body ? `<div>${esc(m.body)}</div>` : '') : esc(m.body);
     const len = m.audio ? ` · 🎤${m.audio_ms ? ' ' + Math.round(m.audio_ms / 1000) + 's' : ''}` : '';
     html += `<div class="m ${parent ? 'bo' : m.sender} ${unread ? 'new' : ''}">${body}<small>${who}${hm(m.created_at)}${len}${m.pending ? ' · đang gửi…' : ''}</small></div>`;
   }
@@ -147,6 +165,56 @@ document.addEventListener('change', (e) => {
   if (c) call('/api/task/done', { id: c.dataset.id, done: c.checked });
 });
 for (const b of document.querySelectorAll('[data-to]')) b.onclick = () => window.open('/call?out=1&to=' + b.dataset.to, 'bocall', 'popup,width=440,height=620');
+// ---------- photos and files: the camera, or any file from the computer (photos shrunk to 1600 px) ----------
+const FILE_MAX = 10_000_000;
+const kb = (n) => (n >= 1e6 ? (n / 1e6).toFixed(1) + ' MB' : Math.max(1, Math.round(n / 1e3)) + ' KB');
+const stamp = () => { const d = new Date(); return `${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}-${pad(d.getHours())}${pad(d.getMinutes())}`; };
+const jpeg = (c) => new Promise((res) => c.toBlob(res, 'image/jpeg', 0.82));
+function fit(w, h) { const k = Math.min(1, 1600 / Math.max(w, h)); const c = document.createElement('canvas'); c.width = Math.round(w * k); c.height = Math.round(h * k); return c; }
+async function sendBlob(blob, name, kind) {
+  if (blob.size > FILE_MAX) { alert(`Tệp quá lớn (${kb(blob.size)}), tối đa 10 MB`); return; }
+  $('btnCam').disabled = $('btnFile').disabled = true;
+  try {
+    const r = await fetch('/api/file', { method: 'POST', headers: { 'x-bo': '1', 'x-name': encodeURIComponent(name), 'x-kind': kind }, body: blob });
+    const j = await r.json();
+    if (!r.ok) throw new Error(j.error || r.status);
+    S = j; render();
+  } catch (e) { alert('Không gửi được: ' + e.message); }
+  $('btnCam').disabled = $('btnFile').disabled = false;
+}
+$('btnFile').onclick = () => $('inFile').click();
+$('inFile').onchange = async (e) => {
+  const f = e.target.files[0]; e.target.value = '';
+  if (!f) return;
+  if (/^image\/(jpeg|png|webp|bmp)$/.test(f.type)) {
+    try {
+      const bmp = await createImageBitmap(f, { imageOrientation: 'from-image' });
+      const c = fit(bmp.width, bmp.height); c.getContext('2d').drawImage(bmp, 0, 0, c.width, c.height);
+      const small = await jpeg(c);
+      if (small && small.size < f.size) return sendBlob(small, `anh-${stamp()}.jpg`, 'img');
+    } catch {}
+  }
+  sendBlob(f, f.name, /^image\/(jpeg|png|gif|webp)$/.test(f.type) ? 'img' : 'file');
+};
+let camStream = null;
+const camOff = () => { camStream?.getTracks().forEach((t) => t.stop()); camStream = null; $('cam').hidden = true; };
+$('btnCam').onclick = async () => {
+  try { camStream = await navigator.mediaDevices.getUserMedia({ video: { width: { ideal: 1280 }, height: { ideal: 720 } }, audio: false }); }
+  catch (e) { alert('Không mở được camera: ' + e.message); return; }
+  $('camV').srcObject = camStream; $('cam').hidden = false;
+};
+$('camNo').onclick = camOff;
+$('camShot').onclick = async () => {
+  const v = $('camV'); if (!v.videoWidth) return;
+  const c = fit(v.videoWidth, v.videoHeight); c.getContext('2d').drawImage(v, 0, 0, c.width, c.height);
+  camOff();
+  const b = await jpeg(c); if (b) sendBlob(b, `anh-${stamp()}.jpg`, 'img');
+};
+document.addEventListener('click', (e) => {
+  const img = e.target.closest('img.fimg');
+  if (img) { $('viewImg').src = img.src; $('viewSave').href = img.src; $('viewSave').download = img.dataset.name; $('view').hidden = false; }
+});
+$('viewNo').onclick = () => { $('view').hidden = true; };
 $('btnRepStop').onclick = () => call('/api/repeat/stop', {});
 window.addEventListener('focus', markRead);
 document.addEventListener('visibilitychange', markRead);

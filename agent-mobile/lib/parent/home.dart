@@ -20,6 +20,7 @@ import 'package:record/record.dart';
 import '../call.dart';
 import '../config.dart';
 import '../e2e.dart';
+import '../files.dart';
 import '../notify.dart';
 import '../relay.dart';
 import '../sched.dart';
@@ -338,8 +339,77 @@ class _ChatState extends State<_Chat> {
   bool speak = true, repeat = false, _recording = false, _sending = false;
   DateTime? _recStart;
   String? _playing;
+  final _uploads = <Map<String, dynamic>>[]; // photos/files being sent from this phone: name, kind, path, size, error
 
   _ParentHomeState get h => widget.h;
+
+  Future<void> _attach() async {
+    if (h.needKey()) return h.toast('Điện thoại này chưa có khóa gia đình (Cài đặt → Mã hóa)');
+    Picked? f;
+    try {
+      f = await pickAttachment(context);
+    } catch (e) {
+      return h.toast(e.toString().replaceFirst('Exception: ', ''));
+    }
+    if (f == null) return;
+    final p = '${(await getTemporaryDirectory()).path}/out/${DateTime.now().millisecondsSinceEpoch}-${safeName(f.name)}';
+    await File(p).parent.create(recursive: true);
+    await File(p).writeAsBytes(f.bytes, flush: true);
+    final u = <String, dynamic>{'name': f.name, 'kind': f.kind, 'path': p, 'size': f.bytes.length, 'dev': h.dev};
+    setState(() => _uploads.add(u));
+    await _upload(u);
+  }
+
+  Future<void> _upload(Map<String, dynamic> u) async {
+    setState(() => u['error'] = null);
+    try {
+      await h.api.file(await File(u['path']).readAsBytes(), u['name'], u['kind'], dev: u['dev']);
+      if (!mounted) return;
+      setState(() => _uploads.remove(u));
+      await h.poll();
+    } catch (e) {
+      if (mounted) setState(() => u['error'] = '$e');
+    }
+  }
+
+  Future<String?> _fileLoad(Map x) async => cachedFile(
+    (await getTemporaryDirectory()).path,
+    x['file'],
+    x['file_name'],
+    () => h.api.fileBytes(x['file']),
+  );
+
+  Widget _pending(Map<String, dynamic> u) => Align(
+    alignment: Alignment.centerRight,
+    child: Container(
+      margin: const EdgeInsets.symmetric(vertical: 4),
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+      constraints: BoxConstraints(maxWidth: MediaQuery.of(context).size.width * 0.8),
+      decoration: BoxDecoration(color: const Color(0xffd8f5dc), borderRadius: BorderRadius.circular(14)),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          FileView(
+            key: ValueKey(u['path']),
+            kind: u['kind'],
+            name: u['name'],
+            size: u['size'],
+            note: u['error'] != null ? '⚠ Không gửi được: ${u['error']}' : 'đang gửi…',
+            load: () async => u['path'] as String,
+          ),
+          if (u['error'] == null) const SizedBox(width: 120, child: LinearProgressIndicator()),
+          if (u['error'] != null)
+            Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                TextButton(onPressed: () => _upload(u), child: const Text('Gửi lại')),
+                TextButton(onPressed: () => setState(() => _uploads.remove(u)), child: const Text('Bỏ')),
+              ],
+            ),
+        ],
+      ),
+    ),
+  );
 
   @override
   void dispose() {
@@ -434,7 +504,7 @@ class _ChatState extends State<_Chat> {
           : ' · đang chờ';
     }
     final spoke = parent && x['speak'] == 1 ? (x['repeat_play'] == 1 ? ' 🔁' : ' 🔊') : '';
-    final open = h.s['keyFp'] != null && x['sealed'] != true && x['audio'] == null ? ' · 🔓 không mã hoá' : '';
+    final open = h.s['keyFp'] != null && x['sealed'] != true && x['audio'] == null && x['file'] == null ? ' · 🔓 không mã hoá' : '';
     final len = x['audio'] != null && x['audio_ms'] != null ? ' · 🎤 ${((x['audio_ms'] as num) / 1000).round()}s' : '';
     final who = [
       if (h.dev == 'all' && h.devices.length > 1) '${parent ? '→ ' : ''}${h.devName(x['device'])}',
@@ -459,6 +529,14 @@ class _ChatState extends State<_Chat> {
                 icon: Icon(_playing == x['audio'] ? Icons.stop : Icons.play_arrow),
                 label: const Text('Nghe'),
               ),
+            if (x['file'] != null)
+              FileView(
+                key: ValueKey(x['file']),
+                kind: x['file_kind'] == 'img' ? 'img' : 'file',
+                name: (x['file_name'] as String?) ?? 'tep',
+                size: x['file_size'] as int?,
+                load: () => _fileLoad(x),
+              ),
             if ((x['body'] as String?)?.isNotEmpty == true) Text(x['body'], style: const TextStyle(fontSize: 16)),
             Text(
               '${who.isEmpty ? '' : '$who · '}${hm(x['created_at'])}$len$spoke$tick$open',
@@ -472,7 +550,7 @@ class _ChatState extends State<_Chat> {
 
   @override
   Widget build(BuildContext context) {
-    final msgs = h.messages.reversed.toList();
+    final msgs = [..._uploads.reversed, ...h.messages.reversed];
     return Column(
       children: [
         Expanded(
@@ -487,7 +565,7 @@ class _ChatState extends State<_Chat> {
                   reverse: true,
                   padding: const EdgeInsets.all(12),
                   itemCount: msgs.length,
-                  itemBuilder: (_, i) => _bubble(msgs[i]),
+                  itemBuilder: (_, i) => i < _uploads.length ? _pending(msgs[i] as Map<String, dynamic>) : _bubble(msgs[i]),
                 ),
         ),
         Padding(
@@ -533,6 +611,7 @@ class _ChatState extends State<_Chat> {
                           decoration: InputDecoration(
                             hintText: h.dev == 'all' ? 'Nhắn cho tất cả các con…' : 'Nhắn cho ${h.devName(h.dev)}…',
                             border: const OutlineInputBorder(),
+                            suffixIcon: IconButton(tooltip: 'Gửi ảnh, tệp', icon: const Icon(Icons.attach_file), onPressed: _attach),
                           ),
                         ),
                 ),

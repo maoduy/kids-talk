@@ -69,6 +69,10 @@ td.n{text-align:right;white-space:nowrap;color:var(--mute);padding-left:8px}
 @keyframes blink{50%{opacity:.25}}
 .m audio{display:block;width:230px;max-width:100%;height:40px;margin:2px 0}
 .m .tr{font-style:italic}
+.fimg{display:block;max-width:240px;max-height:320px;border-radius:10px;margin:2px 0;cursor:zoom-in}
+#viewer{position:fixed;inset:0;z-index:50;background:rgba(0,0,0,.92);display:flex;flex-direction:column;align-items:center;justify-content:center;gap:12px}
+#viewer img{max-width:100vw;max-height:85vh;object-fit:contain}
+#viewer a{color:#fff;text-decoration:none;background:rgba(255,255,255,.2)}
 .vplay{border:0;border-radius:16px;padding:6px 14px;font-size:14px;background:rgba(255,255,255,.25);color:inherit;cursor:pointer;margin:2px 0}
 .m.con .vplay{background:rgba(0,0,0,.08)}
 .devbar{display:flex;gap:8px;padding:8px 16px;background:var(--card);border-bottom:1px solid var(--line);overflow-x:auto}
@@ -141,8 +145,14 @@ td.n{text-align:right;white-space:nowrap;color:var(--mute);padding-left:8px}
   <label><input type="checkbox" id="speak" checked>Đọc to</label>
   <label title="Máy con phát lại liên tục (nghỉ 10 giây, tối đa 1 giờ) đến khi con bấm Dừng hoặc trả lời"><input type="checkbox" id="repeat">Lặp lại</label>
   <button class="sec" id="btnMic" title="Ghi âm giọng nói">🎤</button>
+  <button class="sec" id="btnPhoto" title="Chụp hoặc chọn ảnh">📷</button>
+  <button class="sec" id="btnFile" title="Gửi tệp (tối đa 10 MB)">📎</button>
+  <input type="file" id="inPhoto" accept="image/*" hidden>
+  <input type="file" id="inFile" hidden>
   <button class="pri" id="btnSend">Gửi</button>
 </div>
+<div id="fileBusy" class="mute" style="text-align:center;font-size:13px"></div>
+<div id="viewer" class="hide"><img id="viewImg" alt=""><a id="viewSave" class="vplay">⬇ Lưu ảnh</a></div>
 <div id="recBar" class="hide">
   <span class="recdot"></span><span id="recTime">0:00</span><span class="mute" style="flex:1">Đang ghi âm…</span>
   <button class="sec" id="btnRecCancel">Huỷ</button>

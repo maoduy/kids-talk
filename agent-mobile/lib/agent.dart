@@ -23,6 +23,7 @@ import 'package:path_provider/path_provider.dart';
 
 import 'config.dart';
 import 'e2e.dart';
+import 'files.dart';
 import 'notify.dart';
 import 'relay.dart';
 import 'sched.dart';
@@ -40,11 +41,13 @@ int nowMs() => DateTime.now().millisecondsSinceEpoch;
 String cid() => b64u(List.generate(9, (_) => Random.secure().nextInt(256)));
 
 class _Say {
-  _Say(this.kind, this.text, {this.id, this.audio, this.repeat = false, this.sender = 'bo'});
+  _Say(this.kind, this.text, {this.id, this.audio, this.file, this.fileName, this.repeat = false, this.sender = 'bo'});
   final String kind; // msg | quiet | remind
   final String text;
   final int? id;
   final String? audio;
+  final String? file; // img | file: a photo or a file from a parent
+  final String? fileName;
   final bool repeat;
   final String sender;
 }
@@ -84,6 +87,7 @@ class Agent {
     }
     st.putIfAbsent('outbox', () => []);
     st.putIfAbsent('voice_out', () => []);
+    st.putIfAbsent('file_out', () => []);
     st.putIfAbsent('messages', () => []);
     st.putIfAbsent('tasks', () => []);
     st.putIfAbsent('reminded', () => []);
@@ -157,6 +161,28 @@ class Agent {
           stopRepeat('answered');
           await _save();
           _wakeSync();
+          pushUi();
+        case 'file':
+          // A photo or file the screen copied into the app's folder: uploaded by the sync, like voice answers.
+          (st['file_out'] as List).add({
+            'cid': cid(),
+            'path': m['path'],
+            'name': m['name'],
+            'kind': m['kind'],
+            'size': m['size'],
+            'at': nowMs(),
+          });
+          stopRepeat('answered');
+          await _save();
+          _wakeSync();
+          pushUi();
+        case 'file_drop':
+          final list = st['file_out'] as List;
+          for (final f in list.where((f) => f['cid'] == m['cid']).toList()) {
+            list.remove(f);
+            await File(f['path']).delete().catchError((_) => File(f['path']));
+          }
+          await _save();
           pushUi();
         case 'task_add':
           enqueue({'op': 'task_add', 'id': cid(), 'title': m['title'], 'due_at': m['due_at']});
@@ -232,6 +258,21 @@ class Agent {
         'local_audio': v['path'],
         'audio_ms': v['ms'],
         'created_at': v['at'],
+        'pending': true,
+      });
+    }
+    for (final f in st['file_out'] as List) {
+      msgs.add({
+        'id': null,
+        'sender': 'con',
+        'body': '',
+        'local_file': f['path'],
+        'cid': f['cid'],
+        'file_name': f['name'],
+        'file_kind': f['kind'],
+        'file_size': f['size'],
+        'file_error': f['error'],
+        'created_at': f['at'],
         'pending': true,
       });
     }
@@ -351,6 +392,7 @@ class Agent {
 
   Future<void> syncOnce({bool force = true}) async {
     await _uploadVoices();
+    await _uploadFiles();
     final outbox = (st['outbox'] as List).take(100).toList();
     final ops = [for (final o in outbox) await _seal(o)];
     final since = (st['msg_since'] ?? 0) as int;
@@ -384,10 +426,12 @@ class Agent {
       final m = Map<String, dynamic>.from(raw);
       final parent = parentName.containsKey(m['sender']);
       final body = await e2e.openText(m['body'] ?? '', fromParent: parent);
-      if (body == null) {
-        m.addAll({'body': unsealed, 'speak': 0, 'repeat_play': 0, 'audio': null});
+      final fname = m['file'] == null ? '' : await e2e.openText(m['file_name'] ?? '', fromParent: parent);
+      if (body == null || fname == null) {
+        m.addAll({'body': unsealed, 'speak': 0, 'repeat_play': 0, 'audio': null, 'file': null});
       } else {
         m['body'] = body;
+        if (m['file'] != null) m['file_name'] = fname.isEmpty ? 'tep' : fname;
       }
       final old = known[m['id']];
       if (old != null && old['read_at'] != null) m['read_at'] = old['read_at'];
@@ -405,6 +449,8 @@ class Agent {
             m['body'] ?? '',
             id: m['id'],
             audio: m['audio'],
+            file: m['file'] == null ? null : (m['file_kind'] == 'img' ? 'img' : 'file'),
+            fileName: m['file_name'],
             repeat: m['repeat_play'] == 1,
             sender: m['sender'],
           ),
@@ -482,6 +528,45 @@ class Agent {
     await _save();
   }
 
+  // Photos and files the child sends: 3 per sync. A refusal (too big, no key…) stays in the chat with the
+  // reason until the child removes it; a network error is retried next sync.
+  Future<void> _uploadFiles() async {
+    final list = st['file_out'] as List;
+    for (final v in [...list.where((f) => f['error'] == null).take(3)]) {
+      final f = File(v['path']);
+      if (!await f.exists()) {
+        list.remove(v);
+        continue;
+      }
+      try {
+        final q = 'cid=${v['cid']}&kind=${v['kind']}&size=${v['size']}&at=${v['at']}';
+        await relay.put(
+          '/agent/file?$q',
+          await e2e.encBlob(await f.readAsBytes()),
+          'application/octet-stream',
+          extra: {'x-name': Uri.encodeComponent(await e2e.encText(v['name'] ?? 'tep'))},
+        );
+      } on RelayError catch (e) {
+        log('file upload ${e.status}');
+        if (e.status >= 400 && e.status < 500 && ![401, 408, 429].contains(e.status)) v['error'] = e.message;
+        continue;
+      } catch (e) {
+        log('file upload failed: $e');
+        break;
+      }
+      list.remove(v);
+      // Keep the child's own copy where the chat looks for "c-<cid>": no download of what he just sent.
+      try {
+        final dst = File('$_dir/files/c-${v['cid']}/${safeName(v['name'])}');
+        await dst.parent.create(recursive: true);
+        await f.rename(dst.path);
+      } catch (_) {
+        await f.delete().catchError((_) => f);
+      }
+    }
+    await _save();
+  }
+
   Future<String?> voiceFile(String key) => fetchVoice(relay, e2e, _dir, key);
 
   // ------------------------------------------------------------------ announcements
@@ -509,14 +594,22 @@ class Agent {
           await sound.announce(text: 'Đến giờ rồi con ơi: ${s.text}', times: 2);
           continue;
         }
-        final shown = s.text.isNotEmpty ? s.text : '🎤 $name gửi tin nhắn thoại';
+        final what = s.file == 'img'
+            ? '📷 $name gửi ảnh'
+            : s.file != null
+            ? '📎 $name gửi tệp: ${s.fileName ?? ''}'
+            : '🎤 $name gửi tin nhắn thoại';
+        final shown = s.text.isNotEmpty ? s.text : what;
         await notes.message(s.id ?? 0, '$name nhắn${s.repeat ? ' 🔁' : ''}', shown, repeat: s.repeat, silent: s.kind == 'quiet');
         if (s.kind == 'quiet') continue;
         if (Platform.isAndroid) FlutterForegroundTask.wakeUpScreen();
         final clip = s.audio != null ? await voiceFile(s.audio!) : null;
-        final text = clip == null
-            ? '$name nhắn: ${s.text.isNotEmpty ? s.text : '$name gửi tin nhắn thoại, con mở ứng dụng để nghe'}'
-            : null;
+        final said = s.file == 'img'
+            ? '$name gửi ảnh, con mở ứng dụng để xem'
+            : s.file != null
+            ? '$name gửi tệp, con mở ứng dụng để xem'
+            : '$name gửi tin nhắn thoại, con mở ứng dụng để nghe';
+        final text = clip == null ? '$name nhắn: ${s.text.isNotEmpty ? s.text : said}' : null;
         if (s.repeat) {
           await _repeatLoop(s, name, clip, text);
         } else {
@@ -531,7 +624,8 @@ class Agent {
   Future<void> _repeatLoop(_Say s, String name, String? clip, String? text) async {
     final end = DateTime.now().add(repeatMax);
     _repeatStop = Completer();
-    repeat = {'id': s.id, 'body': s.text.isNotEmpty ? s.text : '🎤 tin nhắn thoại', 'n': 0, 'name': name};
+    final what = s.file == 'img' ? '📷 ảnh' : s.file != null ? '📎 tệp' : '🎤 tin nhắn thoại';
+    repeat = {'id': s.id, 'body': s.text.isNotEmpty ? s.text : what, 'n': 0, 'name': name};
     pushUi();
     var reason = 'timeout';
     while (true) {
@@ -729,6 +823,22 @@ String callUuid(String id) {
   final h = b.take(16).map((x) => x.toRadixString(16).padLeft(2, '0')).join();
   return '${h.substring(0, 8)}-${h.substring(8, 12)}-${h.substring(12, 16)}-${h.substring(16, 20)}-${h.substring(20, 32)}'
       .toUpperCase();
+}
+
+/// A photo or file from the relay, decrypted and cached (see cachedFile). A parent's file that is not encrypted
+/// while a family key is set is refused.
+Future<String?> fetchFile(Relay relay, E2E e2e, String dir, String key, String? name) async {
+  try {
+    return await cachedFile(
+      dir,
+      key,
+      name,
+      () async => e2e.decBlob(await relay.bytes('/agent/file/$key'), fromParent: !key.startsWith('c-')),
+    );
+  } catch (e) {
+    logd('file get failed $key: $e');
+    return null;
+  }
 }
 
 /// A voice clip from the relay as a local WAV file (decrypted; refused if a parent's clip is not encrypted
