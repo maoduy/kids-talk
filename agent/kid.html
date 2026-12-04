@@ -183,8 +183,15 @@ async function sendBlob(blob, name, kind) {
   $('btnCam').disabled = $('btnFile').disabled = false;
 }
 $('btnFile').onclick = () => $('inFile').click();
-$('inFile').onchange = async (e) => {
-  const f = e.target.files[0]; e.target.value = '';
+$('inFile').onchange = (e) => { const f = e.target.files[0]; e.target.value = ''; sendPicked(f); };
+// Ctrl+V of a copied picture or file sends it; pasting plain text still goes into the box
+document.addEventListener('paste', (e) => {
+  const f = [...(e.clipboardData?.files || [])][0];
+  if (!f || $('btnFile').disabled) return;
+  e.preventDefault();
+  sendPicked(f.name && f.name !== 'image.png' ? f : new File([f], `anh-${stamp()}.${(f.type.split('/')[1] || 'png').replace('jpeg', 'jpg')}`, { type: f.type }));
+});
+async function sendPicked(f) {
   if (!f) return;
   if (/^image\/(jpeg|png|webp|bmp)$/.test(f.type)) {
     try {
@@ -195,7 +202,7 @@ $('inFile').onchange = async (e) => {
     } catch {}
   }
   sendBlob(f, f.name, /^image\/(jpeg|png|gif|webp)$/.test(f.type) ? 'img' : 'file');
-};
+}
 let camStream = null;
 const camOff = () => { camStream?.getTracks().forEach((t) => t.stop()); camStream = null; $('cam').hidden = true; };
 $('btnCam').onclick = async () => {

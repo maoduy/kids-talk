@@ -296,6 +296,13 @@ async function sendFile(file) {
 $('btnPhoto').onclick = () => $('inPhoto').click();
 $('btnFile').onclick = () => $('inFile').click();
 for (const id of ['inPhoto', 'inFile']) $(id).onchange = (e) => { const f = e.target.files[0]; e.target.value = ''; sendFile(f); };
+// Ctrl+V of a copied picture or file sends it; pasting plain text still goes into the box
+document.addEventListener('paste', (e) => {
+  const f = [...(e.clipboardData?.files || [])][0];
+  if (!f || $('btnFile').disabled) return;
+  e.preventDefault();
+  sendFile(f.name && f.name !== 'image.png' ? f : new File([f], `anh-${stamp()}.${(f.type.split('/')[1] || 'png').replace('jpeg', 'jpg')}`, { type: f.type }));
+});
 
 const SHOTURL = new Map(); // screenshot id → blob URL of the decrypted JPEG
 async function shotUrl(id) {
