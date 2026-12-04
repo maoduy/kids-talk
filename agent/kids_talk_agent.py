@@ -189,7 +189,7 @@ SYNC_EVERY = 1800   # safety sync: changes arrive at once (WebSocket / long-poll
 WAIT_S = 55         # the relay holds the long-poll up to 55 s
 SAMPLE_EVERY = 10
 IDLE_AWAY = 120
-VERSION = '9'
+VERSION = '10'
 VAD_MODEL = CONF.get('vad_model', '/opt/kids-talk/silero_vad.onnx')
 LISTEN_WAIT = float(CONF.get('listen_wait', 10))     # s to start talking, else nothing is sent
 LISTEN_SILENCE = float(CONF.get('listen_silence', 2))  # s of silence that ends the answer
@@ -577,12 +577,19 @@ def _mins(s):
     return int(h) * 60 + int(m)
 
 
+def open_today(S, t=None):
+    """"Mở cả hôm nay": a parent opened it for today (open_day = this computer's local date)."""
+    return bool(S and S.get('open_day')) and S['open_day'] == time.strftime('%Y-%m-%d', time.localtime((t or now_ms()) / 1000))
+
+
 def sched_state(S, t=None):
     """(locked, open_at_ms): locked by the schedule now, and when it opens again (None: not within a week)."""
     if not S or not S.get('on'):
         return False, None
     t = t or now_ms()
     if S.get('extra_until') and t < S['extra_until']:
+        return False, None
+    if open_today(S, t):
         return False, None
     lt = time.localtime(t / 1000)
     day, cur = (lt.tm_wday + 1) % 7, lt.tm_hour * 60 + lt.tm_min
@@ -623,6 +630,8 @@ def lock_texts(want, until, why, by):
 def unlock_note(prev_why):
     if prev_why == 'sched':
         S = meta('sched', {}) or {}
+        if open_today(S):
+            return f"🔓 {PARENT.get(S.get('open_by'), 'Bố')} mở máy cả hôm nay"
         if S.get('extra_until') and now_ms() < S['extra_until']:
             return f"🔓 {PARENT.get(S.get('extra_by'), 'Bố')} cho thêm giờ đến {hhmm(S['extra_until'])}"
         return '🔓 Đến giờ dùng máy, máy đã mở'

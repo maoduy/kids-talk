@@ -167,6 +167,10 @@ async function openState(j) {
       delete d.status.e;
     }
     if (d.lock?.msg) d.lock.msg = (await op(d.lock.msg)) ?? '';
+    if (d.policy?.p) {
+      const p = await op(d.policy.p);
+      try { d.policy.rules = p ? JSON.parse(p) : null; } catch { d.policy.rules = null; }
+    }
   }
 }
 // Once the family has a key, a phone without it must not send plaintext (the relay refuses it anyway).
@@ -571,6 +575,7 @@ $('btnTask').onclick = async () => {
 function renderPc() {
   renderLock();
   renderSched();
+  renderApps();
   const D = devObj(pcDev()) || {};
   const many = DEV === 'all' && S.devices.length > 1;
   $('pcDevBar').classList.toggle('hide', !many);
@@ -617,9 +622,12 @@ function renderPc() {
 // ---- allowed hours (the same rule as sched_state() in the agents: days "0".."6", 0 = Sunday)
 const SDAYS = [[1, 'T2'], [2, 'T3'], [3, 'T4'], [4, 'T5'], [5, 'T6'], [6, 'T7'], [0, 'CN']];
 const mins = (x) => Number(x.slice(0, 2)) * 60 + Number(x.slice(3, 5));
+const ymd = (d) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+const openToday = (Sc, t) => !!Sc?.open_day && Sc.open_day === ymd(new Date(t));   // "Mở cả hôm nay"
 function schedState(Sc, t) {
   if (!Sc?.on) return [false, null];
   if (Sc.extra_until && t < Sc.extra_until) return [false, null];
+  if (openToday(Sc, t)) return [false, null];
   const d = new Date(t), day = d.getDay(), cur = d.getHours() * 60 + d.getMinutes();
   const win = (k) => (Sc.days || {})[k] || [];
   if (win(day).some(([a, b]) => mins(a) <= cur && cur < mins(b))) return [false, null];
@@ -646,10 +654,14 @@ function renderSched() {
   }
   const [locked, at] = schedState(Sc, S.now || Date.now());
   const extra = Sc.extra_until && Sc.extra_until > (S.now || Date.now());
-  $('schedState').textContent = !Sc.on ? 'Chưa bật: máy dùng được cả ngày.'
+  const open = openToday(Sc, S.now || Date.now());
+  $('schedState').textContent = open ? `${PARENT[Sc.open_by] || 'Bố'} đã mở máy cả hôm nay (đến 0:00).`
+    : !Sc.on ? 'Chưa bật: máy dùng được cả ngày.'
     : extra ? `${PARENT[Sc.extra_by] || 'Bố'} cho thêm giờ đến ${when(Sc.extra_until)}.`
     : locked ? `Bây giờ ngoài giờ dùng máy: máy khóa${at ? ' đến ' + when(at) : ''}.` : 'Bây giờ trong giờ dùng máy.';
   $('btnExtraOff').classList.toggle('hide', !extra);
+  $('btnOpenToday').classList.toggle('hide', open);
+  $('btnOpenTodayOff').classList.toggle('hide', !open);
 }
 $('btnSchedCopy').onclick = () => {
   for (const k of [2, 3, 4, 5]) {
@@ -676,6 +688,67 @@ $('btnExtra').onclick = async () => {
 };
 $('btnExtraOff').onclick = async () => {
   try { await api('/api/schedule/extra', { device: pcDev(), minutes: 0 }); poll(); } catch (e) { alertBox(e.message); }
+};
+$('btnOpenToday').onclick = async () => {
+  try { await api('/api/open-today', { device: pcDev(), on: true, day: ymd(new Date()) }); poll(); } catch (e) { alertBox(e.message); }
+};
+$('btnOpenTodayOff').onclick = async () => {
+  try { await api('/api/open-today', { device: pcDev(), on: false }); poll(); } catch (e) { alertBox(e.message); }
+};
+// ---- apps on a child's Android phone that runs as Device Owner (the phone applies the rules itself)
+const APPMIN = [['', 'Cho dùng'], ['block', '⛔ Chặn'], ['15', '15 phút/ngày'], ['30', '30 phút/ngày'], ['60', '1 giờ/ngày'],
+  ['120', '2 giờ/ngày'], ['180', '3 giờ/ngày']];
+let APPS = { dev: null, at: null, rules: null, dirty: false };   // the parents' draft for the shown phone
+function renderApps() {
+  const D = devObj(pcDev()) || {};
+  const ph = D.status?.phone;
+  $('appsCard').classList.toggle('hide', !ph?.owner);
+  if (!ph?.owner || $('appsCard').contains(document.activeElement)) return;
+  const R = D.policy?.rules || {};
+  if (APPS.dev !== D.id || (!APPS.dirty && APPS.at !== (D.policy?.at || 0))) {
+    APPS = { dev: D.id, at: D.policy?.at || 0, rules: JSON.parse(JSON.stringify({ apps: {}, ...R, release: false })), dirty: false };
+  }
+  $('polNoInstall').checked = !!APPS.rules.no_install;
+  $('polNoDebug').checked = !!APPS.rules.no_debug;
+  const apps = (D.status.apps || []).filter((a) => !a.keep);
+  $('appsList').innerHTML = apps.length ? '<table>' + apps.map((a) => {
+    const r = APPS.rules.apps[a.pkg] || {};
+    const v = r.block ? 'block' : r.min ? String(r.min) : '';
+    const opts = APPMIN.some(([k]) => k === v) ? APPMIN : [...APPMIN, [v, `${v} phút/ngày`]];
+    return `<tr><td>${a.off ? '⏸ ' : ''}${esc(a.app)}<div class="mute">${a.sec ? 'hôm nay ' + dur(a.sec) : ''}</div></td>
+      <td class="n"><select data-pkg="${esc(a.pkg)}">${opts.map(([k, n]) => `<option value="${k}"${k === v ? ' selected' : ''}>${n}</option>`).join('')}</select></td></tr>`;
+  }).join('') + '</table>' : '<div class="mute">Chưa có danh sách ứng dụng.</div>';
+}
+$('appsList').addEventListener('change', (e) => {
+  const pkg = e.target.dataset?.pkg;
+  if (!pkg) return;
+  const v = e.target.value;
+  if (!v) delete APPS.rules.apps[pkg];
+  else APPS.rules.apps[pkg] = v === 'block' ? { block: true } : { min: Number(v) };
+  APPS.dirty = true;
+});
+$('polNoInstall').onchange = () => { APPS.rules.no_install = $('polNoInstall').checked; APPS.dirty = true; };
+$('polNoDebug').onchange = () => { APPS.rules.no_debug = $('polNoDebug').checked; APPS.dirty = true; };
+async function savePolicy(rules) {
+  if (needKey()) return;
+  await api('/api/policy', { device: APPS.dev, p: await KT.encText(JSON.stringify(rules)) });
+  APPS.dirty = false;
+  document.activeElement?.blur();
+  poll();
+}
+$('btnPolicy').onclick = () => savePolicy(APPS.rules).catch((e) => alertBox(e.message));
+// Ending the management needs a second press within 5 s (no browser dialogs here).
+$('btnRelease').onclick = async () => {
+  const b = $('btnRelease');
+  if (!b.dataset.sure) {
+    b.dataset.sure = '1';
+    b.textContent = 'Bấm lần nữa: gỡ hết quy định, con gỡ được ứng dụng';
+    setTimeout(() => { delete b.dataset.sure; b.textContent = 'Thôi quản lý điện thoại'; }, 5000);
+    return;
+  }
+  delete b.dataset.sure;
+  b.textContent = 'Thôi quản lý điện thoại';
+  try { await savePolicy({ release: true }); } catch (e) { alertBox(e.message); }
 };
 function renderLock() {
   const D = devObj(pcDev()) || {};

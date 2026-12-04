@@ -22,6 +22,7 @@ export interface Env {
   TURN_SECRET?: string;   // your own coturn's use-auth-secret (TURN REST credentials) …
   TURN_HOST?: string;     // … and its host name
   FIRST_DEVICE?: string;  // id of the computer that uses AGENT_TOKEN (default 'kid1')
+  TZ_OFFSET_MIN?: string; // the family's time zone, minutes east of UTC (only a fallback for "Mở cả hôm nay")
   // iPhone of a child (agent-mobile): Apple push. A .p8 key from developer.apple.com (Keys → APNs).
   APNS_KEY?: string;      // contents of AuthKey_XXXX.p8 (PEM)
   APNS_KEY_ID?: string;
@@ -644,7 +645,7 @@ async function handleApi(req: Request, env: Env, ctx: ExecutionContext, path: st
       .all();
     // All devices in 2 queries (not 6 per device).
     const all = await devices(env);
-    const keys = all.flatMap((d) => [dk('status', d.id), dk('last_seen', d.id), dk('lock', d.id), `sched:${d.id}`, `sreq:${d.id}`]);
+    const keys = all.flatMap((d) => [dk('status', d.id), dk('last_seen', d.id), dk('lock', d.id), `sched:${d.id}`, `sreq:${d.id}`, `policy:${d.id}`]);
     const kv = new Map<string, unknown>();
     if (keys.length) {
       const { results } = await env.DB.prepare(`SELECT k, v FROM kv WHERE k IN (${keys.map(() => '?').join(',')})`).bind(...keys).all<{ k: string; v: string }>();
@@ -672,6 +673,7 @@ async function handleApi(req: Request, env: Env, ctx: ExecutionContext, path: st
         online: !!lastSeen && now - lastSeen < ONLINE_MS,
         lock: kv.get(dk('lock', d.id)) || null,
         sched: kv.get(`sched:${d.id}`) || null,
+        policy: kv.get(`policy:${d.id}`) || null,
         shots: shotRows.filter((r) => r.device === d.id).map(({ rn, ...r }) => r),
       });
     }
@@ -855,6 +857,41 @@ async function handleApi(req: Request, env: Env, ctx: ExecutionContext, path: st
     const min = Math.max(0, Math.min(12 * 60, Number(body.minutes) || 0));
     const old = (await kvGet<any>(env, `sched:${d.id}`)) || { on: false, days: {} };
     await kvSet(env, `sched:${d.id}`, { ...old, extra_until: min ? now + min * 60_000 : null, extra_by: who });
+    await bump(env, d.id);
+    return json({ ok: true });
+  }
+  // "Mở cả hôm nay": open the device for the rest of today. Lifts a manual lock now and sets `open_day`, the
+  // device's local date ("YYYY-MM-DD", sent by the parent's phone; the relay's TZ as a fallback): the device
+  // ignores the allowed hours until its own midnight, also offline. A manual lock afterwards still locks it.
+  // on: false takes it back.
+  if (path === '/api/open-today' && req.method === 'POST') {
+    const [d] = await pickDevices(env, body.device || FIRST);
+    if (!d) return bad('Không có máy này', 404);
+    const old = (await kvGet<any>(env, `sched:${d.id}`)) || { on: false, days: {} };
+    if (body.on === false) {
+      await kvSet(env, `sched:${d.id}`, { ...old, open_day: null });
+    } else {
+      const day = /^\d{4}-\d{2}-\d{2}$/.test(body.day)
+        ? body.day
+        : new Date(now + Number(env.TZ_OFFSET_MIN || 0) * 60_000).toISOString().slice(0, 10);
+      await kvSet(env, `sched:${d.id}`, { ...old, open_day: day, open_by: who });
+      const L = await kvGet<any>(env, dk('lock', d.id));
+      if (L?.on) await kvSet(env, dk('lock', d.id), { on: false, by: who, at: now });
+    }
+    await bump(env, d.id);
+    return json({ ok: true });
+  }
+
+  // Apps on a child's Android phone that runs as Device Owner: {apps: {pkg: {block: true} | {min: N}}, no_install,
+  // release}. Sealed with the family key (which apps the child has is private): the relay keeps it as it comes and
+  // hands it to the phone, which applies it by its own clock and usage data (so also offline).
+  if (path === '/api/policy' && req.method === 'POST') {
+    const [d] = await pickDevices(env, body.device || FIRST);
+    if (!d) return bad('Không có máy này', 404);
+    const p = body.p;
+    if (typeof p !== 'string' || p.length > 64_000) return bad('policy?');
+    if (keyFp && !isEnc(p)) return bad(NEED_KEY, 409);
+    await kvSet(env, `policy:${d.id}`, { p, by: who, at: now });
     await bump(env, d.id);
     return json({ ok: true });
   }
@@ -1057,8 +1094,8 @@ async function handleApi(req: Request, env: Env, ctx: ExecutionContext, path: st
       env.DB.prepare('DELETE FROM tasks WHERE device=?').bind(id),
       env.DB.prepare('DELETE FROM commands WHERE device=?').bind(id),
       env.DB.prepare('DELETE FROM calls WHERE device=?').bind(id),
-      env.DB.prepare('DELETE FROM kv WHERE k IN (?,?,?,?,?,?,?)').bind(
-        `last_seen:${id}`, `lock:${id}`, `status:${id}`, `ver:${id}`, `sched:${id}`, `apns:${id}`, `sreq:${id}`,
+      env.DB.prepare('DELETE FROM kv WHERE k IN (?,?,?,?,?,?,?,?)').bind(
+        `last_seen:${id}`, `lock:${id}`, `status:${id}`, `ver:${id}`, `sched:${id}`, `apns:${id}`, `sreq:${id}`, `policy:${id}`,
       ),
     ]);
     await bumpParents(env);
@@ -1176,6 +1213,7 @@ async function handleAgent(req: Request, env: Env, ctx: ExecutionContext, path: 
       commands: cmds.results,
       lock: (await kvGet(env, dk('lock', D))) || { on: false },
       sched: (await kvGet(env, `sched:${D}`)) || { on: false },
+      policy: await kvGet(env, `policy:${D}`),
       call: await openCall(env, ctx, D),
       device: dev,
       ver,

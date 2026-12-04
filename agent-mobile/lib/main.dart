@@ -51,7 +51,10 @@ class AgentTask extends TaskHandler {
   }
 
   @override
-  void onRepeatEvent(DateTime timestamp) => agent?.reconcileLock();
+  void onRepeatEvent(DateTime timestamp) {
+    agent?.reconcileLock();
+    agent?.applyApps();   // every 30 s: apps that reached their daily time get paused
+  }
 
   @override
   Future<void> onDestroy(DateTime timestamp, bool isTimeout) async {
@@ -917,6 +920,7 @@ class _SettingsPageState extends State<SettingsPage> with WidgetsBindingObserver
       r['overlay'] = await FlutterForegroundTask.canDrawOverlays;
       r['usage'] = await KtDevice.usageAccess();
       r['admin'] = await KtDevice.adminActive();
+      r['owner'] = await KtDevice.owner();
     }
     if (mounted) setState(() => p = r);
   }
@@ -992,6 +996,14 @@ class _SettingsPageState extends State<SettingsPage> with WidgetsBindingObserver
             KtDevice.openUsageAccess,
           ),
           _perm('admin', 'Cho phép khóa máy', 'Để bố mẹ khóa điện thoại từ xa', KtDevice.requestAdmin),
+          ListTile(
+            leading: Icon(p['owner'] == true ? Icons.verified_user : Icons.info_outline,
+                color: p['owner'] == true ? Colors.green : Colors.grey),
+            title: const Text('Bố mẹ quản lý ứng dụng'),
+            subtitle: Text(p['owner'] == true
+                ? 'Đang bật: bố mẹ đặt giờ cho từng ứng dụng. Ứng dụng này không gỡ được.'
+                : 'Chưa bật (bố mẹ cài một lần bằng máy tính, xem hướng dẫn)'),
+          ),
         ],
         if (Platform.isIOS)
           const ListTile(
@@ -1003,12 +1015,14 @@ class _SettingsPageState extends State<SettingsPage> with WidgetsBindingObserver
             ),
           ),
         const Divider(),
-        ListTile(
-          leading: const Icon(Icons.link_off),
-          title: const Text('Gỡ ghép nối'),
-          subtitle: const Text('Giữ lâu để gỡ'),
-          onLongPress: _unpair,
-        ),
+        // Managed by the parents: only they end it (their app: "Thôi quản lý"), not an unpair from here.
+        if (p['owner'] != true)
+          ListTile(
+            leading: const Icon(Icons.link_off),
+            title: const Text('Gỡ ghép nối'),
+            subtitle: const Text('Giữ lâu để gỡ'),
+            onLongPress: _unpair,
+          ),
         const ListTile(
           title: Text('Phiên bản $agentVersion', style: TextStyle(color: Colors.grey)),
         ),

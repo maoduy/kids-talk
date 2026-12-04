@@ -35,7 +35,7 @@ import urllib.parse
 import urllib.request
 import wave
 
-VERSION = 'w7'
+VERSION = 'w8'
 APP = os.path.dirname(os.path.abspath(__file__))
 DATA = os.environ.get('KT_DATA', r'C:\ProgramData\KidsTalk')
 AUDIO = os.path.join(DATA, 'audio')          # readable by the child (helper plays these)
@@ -743,12 +743,19 @@ def service_main():
         return int(h) * 60 + int(m)
 
 
+    def open_today(S, t=None):
+        """"Mở cả hôm nay": a parent opened it for today (open_day = this computer's local date)."""
+        return bool(S and S.get('open_day')) and S['open_day'] == time.strftime('%Y-%m-%d', time.localtime((t or now_ms()) / 1000))
+
+
     def sched_state(S, t=None):
         """(locked, open_at_ms): locked by the schedule now, and when it opens again (None: not within a week)."""
         if not S or not S.get('on'):
             return False, None
         t = t or now_ms()
         if S.get('extra_until') and t < S['extra_until']:
+            return False, None
+        if open_today(S, t):
             return False, None
         lt = time.localtime(t / 1000)
         day, cur = (lt.tm_wday + 1) % 7, lt.tm_hour * 60 + lt.tm_min
@@ -789,6 +796,8 @@ def service_main():
     def unlock_note(prev_why):
         if prev_why == 'sched':
             S = meta('sched', {}) or {}
+            if open_today(S):
+                return f"🔓 {PARENT.get(S.get('open_by'), 'Bố')} mở máy cả hôm nay"
             if S.get('extra_until') and now_ms() < S['extra_until']:
                 return f"🔓 {PARENT.get(S.get('extra_by'), 'Bố')} cho thêm giờ đến {hhmm(S['extra_until'])}"
             return '🔓 Đến giờ dùng máy, máy đã mở'

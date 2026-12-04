@@ -7,7 +7,7 @@ import 'package:http/http.dart' as http;
 
 import 'config.dart';
 
-const agentVersion = 'm2';
+const agentVersion = 'm3';
 
 class RelayError implements Exception {
   RelayError(this.status, this.message);

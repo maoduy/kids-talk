@@ -19,6 +19,9 @@ import android.os.PowerManager
 import android.os.Process
 import android.provider.Settings
 import android.app.AppOpsManager
+import android.Manifest
+import android.os.UserManager
+import android.telecom.TelecomManager
 import io.flutter.embedding.engine.plugins.FlutterPlugin
 import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.MethodChannel
@@ -121,12 +124,87 @@ class KtDevicePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                     }
                     result.success(true)
                 }
+                // ---- Device Owner (set once with adb on a freshly reset phone, see agent-mobile/README.md)
+                "owner" -> result.success(dpm.isDeviceOwnerApp(ctx.packageName))
+                "apps" -> result.success(apps())
+                "suspend" -> {
+                    val pkgs = call.argument<List<String>>("pkgs") ?: emptyList()
+                    val on = call.argument<Boolean>("on") ?: true
+                    if (!dpm.isDeviceOwnerApp(ctx.packageName)) { result.success(pkgs); return }
+                    val keep = protectedPkgs()
+                    val todo = pkgs.filter { it !in keep }
+                    val failed = dpm.setPackagesSuspended(admin, todo.toTypedArray(), on).toList()
+                    result.success(failed + pkgs.filter { it in keep })
+                }
+                "harden" -> result.success(harden(call.argument<Boolean>("no_install") ?: false,
+                    call.argument<Boolean>("no_debug") ?: false))
+                "release" -> {
+                    if (!dpm.isDeviceOwnerApp(ctx.packageName)) { result.success(false); return }
+                    val pkgs = call.argument<List<String>>("pkgs") ?: emptyList()
+                    if (pkgs.isNotEmpty()) dpm.setPackagesSuspended(admin, pkgs.toTypedArray(), false)
+                    for (r in ALWAYS + OPTIONAL) dpm.clearUserRestriction(admin, r)
+                    dpm.setUninstallBlocked(admin, ctx.packageName, false)
+                    @Suppress("DEPRECATION") dpm.clearDeviceOwnerApp(ctx.packageName)
+                    result.success(true)
+                }
                 "registerPush" -> result.success(null)   // iOS only
                 else -> result.notImplemented()
             }
         } catch (e: Exception) {
             result.error("device", e.message, null)
         }
+    }
+
+    /** Apps never paused: this app, the home screen, the phone app, the system UI. */
+    private fun protectedPkgs(): Set<String> {
+        val pm = ctx.packageManager
+        val home = pm.resolveActivity(Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME), 0)?.activityInfo?.packageName
+        val dialer = try {
+            (ctx.getSystemService(Context.TELECOM_SERVICE) as TelecomManager).defaultDialerPackage
+        } catch (e: Exception) { null }
+        return setOfNotNull(ctx.packageName, home, dialer, "com.android.systemui", "com.android.settings")
+    }
+
+    /** The apps the child can open (those with an icon on the home screen), with whether they are paused now. */
+    private fun apps(): List<Map<String, Any>> {
+        val pm = ctx.packageManager
+        val owner = dpm.isDeviceOwnerApp(ctx.packageName)
+        val keep = protectedPkgs()
+        val seen = HashSet<String>()
+        return pm.queryIntentActivities(Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER), 0)
+            .mapNotNull { it.activityInfo?.packageName }
+            .filter { it != ctx.packageName && seen.add(it) }
+            .map { p ->
+                mapOf("pkg" to p, "app" to label(p), "keep" to (p in keep),
+                    "off" to (owner && try { dpm.isPackageSuspended(admin, p) } catch (e: Exception) { false }))
+            }
+            .sortedBy { (it["app"] as String).lowercase() }
+    }
+
+    /** As Device Owner: the child cannot remove, stop or clear this app, reset the phone or boot to safe mode;
+     *  the app gets its permissions without asking. Optional: no installing apps, no developer options. */
+    private fun harden(noInstall: Boolean, noDebug: Boolean): Boolean {
+        if (!dpm.isDeviceOwnerApp(ctx.packageName)) return false
+        dpm.setUninstallBlocked(admin, ctx.packageName, true)
+        for (r in ALWAYS) dpm.addUserRestriction(admin, r)
+        for (r in INSTALL) if (noInstall) dpm.addUserRestriction(admin, r) else dpm.clearUserRestriction(admin, r)
+        if (noDebug) dpm.addUserRestriction(admin, UserManager.DISALLOW_DEBUGGING_FEATURES)
+        else dpm.clearUserRestriction(admin, UserManager.DISALLOW_DEBUGGING_FEATURES)
+        val perms = mutableListOf(Manifest.permission.RECORD_AUDIO, Manifest.permission.CAMERA)
+        if (Build.VERSION.SDK_INT >= 33) perms.add(Manifest.permission.POST_NOTIFICATIONS)
+        if (Build.VERSION.SDK_INT >= 31) perms.add(Manifest.permission.BLUETOOTH_CONNECT)
+        for (p in perms) try {
+            dpm.setPermissionGrantState(admin, ctx.packageName, p, DevicePolicyManager.PERMISSION_GRANT_STATE_GRANTED)
+        } catch (e: Exception) { }
+        return true
+    }
+
+    companion object {
+        private val ALWAYS = listOf(UserManager.DISALLOW_FACTORY_RESET, UserManager.DISALLOW_SAFE_BOOT,
+            UserManager.DISALLOW_APPS_CONTROL, UserManager.DISALLOW_ADD_USER)
+        private val INSTALL = listOf(UserManager.DISALLOW_INSTALL_APPS, UserManager.DISALLOW_INSTALL_UNKNOWN_SOURCES,
+            UserManager.DISALLOW_UNINSTALL_APPS)
+        private val OPTIONAL = INSTALL + UserManager.DISALLOW_DEBUGGING_FEATURES
     }
 
     private fun usageAccess(): Boolean {
@@ -185,7 +263,8 @@ class KtDevicePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
         return mapOf(
             "access" to true,
             "front" to front?.let { if (it in skip) null else mapOf("pkg" to it, "app" to lab(it)) },
-            "today" to apps.take(12).map { mapOf("app" to lab(it.key), "sec" to it.value / 1000) },
+            "today" to apps.take(12).map { mapOf("app" to lab(it.key), "pkg" to it.key, "sec" to it.value / 1000) },
+            "pkgs" to apps.associate { it.key to it.value / 1000 },
             "total" to apps.sumOf { it.value } / 1000,
             "recent" to recent.takeLast(15).reversed().map { mapOf("at" to it["at"], "app" to lab(it["app"] as String), "title" to "") },
         )

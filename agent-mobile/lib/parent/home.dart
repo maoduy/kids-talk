@@ -915,6 +915,7 @@ class _DeviceState extends State<_Device> {
             ],
           ]),
           _SchedCard(key: ValueKey('sched-$id'), h: h, dev: D),
+          if (ph?['owner'] == true) _AppsCard(key: ValueKey('apps-$id'), h: h, dev: D),
           card([
             Row(
               children: [
@@ -1299,15 +1300,23 @@ class _SchedCardState extends State<_SchedCard> {
     await widget.h.poll();
   }
 
+  Future<void> _openToday(bool on) async {
+    await widget.h.api.openToday(widget.dev['id'], on).catchError((e) => widget.h.toast('$e'));
+    await widget.h.poll();
+  }
+
   @override
   Widget build(BuildContext context) {
     _load();
     final now = widget.h.s['now'] ?? DateTime.now().millisecondsSinceEpoch;
     final (locked, at) = schedState(S, now);
+    final open = openToday(S, now);
     final ex = S['extra_until'] as int?;
     final extraOn = ex != null && ex > now;
     final String state;
-    if (S['on'] != true) {
+    if (open) {
+      state = '${parentLabel[S['open_by']] ?? 'Bố'} đã mở máy cả hôm nay (đến 0:00).';
+    } else if (S['on'] != true) {
       state = 'Chưa bật: máy dùng được cả ngày.';
     } else if (extraOn) {
       state = '${parentLabel[S['extra_by']] ?? 'Bố'} cho thêm giờ đến ${when(ex)}.';
@@ -1386,6 +1395,151 @@ class _SchedCardState extends State<_SchedCard> {
                 const SizedBox(width: 8),
                 FilledButton.tonal(onPressed: () => _extra(extra), child: const Text('➕ Cho thêm giờ')),
                 if (extraOn) TextButton(onPressed: () => _extra(0), child: const Text('Thôi')),
+              ],
+            ),
+            Row(
+              children: [
+                open
+                    ? OutlinedButton(onPressed: () => _openToday(false), child: const Text('Thôi mở cả hôm nay'))
+                    : FilledButton.tonal(onPressed: () => _openToday(true), child: const Text('🔓 Mở cả hôm nay')),
+              ],
+            ),
+            const Text(
+              'Mở cả hôm nay: mở khóa ngay và bỏ qua giờ dùng máy đến 0:00 đêm nay. Bố mẹ vẫn khóa tay được.',
+              style: TextStyle(color: Colors.grey),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+
+/// Apps on a child's Android phone that runs as Device Owner: block one, or allow it N minutes a day. The phone
+/// applies the rules itself (its own clock and usage data, also offline); a paused app opens again at midnight.
+class _AppsCard extends StatefulWidget {
+  const _AppsCard({super.key, required this.h, required this.dev});
+  final _ParentHomeState h;
+  final Map dev;
+  @override
+  State<_AppsCard> createState() => _AppsCardState();
+}
+
+class _AppsCardState extends State<_AppsCard> {
+  static const _opts = [('', 'Cho dùng'), ('block', '⛔ Chặn'), ('15', '15 phút/ngày'), ('30', '30 phút/ngày'),
+    ('60', '1 giờ/ngày'), ('120', '2 giờ/ngày'), ('180', '3 giờ/ngày')];
+  Map<String, dynamic> rules = {'apps': <String, dynamic>{}};
+  bool dirty = false, sure = false;
+  Object? _seen = const Object();
+
+  void _load() {
+    final pol = widget.dev['policy'] as Map?;
+    if (dirty || _seen == pol?['at']) return;
+    _seen = pol?['at'];
+    final r = pol?['rules'] is Map ? Map<String, dynamic>.from(pol!['rules']) : <String, dynamic>{};
+    rules = {
+      'apps': Map<String, dynamic>.from(r['apps'] as Map? ?? {}),
+      'no_install': r['no_install'] == true,
+      'no_debug': r['no_debug'] == true,
+    };
+  }
+
+  void _edit(VoidCallback f) => setState(() {
+    f();
+    dirty = true;
+  });
+
+  Future<void> _save(Map r) async {
+    if (widget.h.needKey()) return;
+    try {
+      await widget.h.api.policy(widget.dev['id'], r);
+      dirty = false;
+      widget.h.toast('Đã lưu');
+      await widget.h.poll();
+    } catch (e) {
+      widget.h.toast('$e');
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    _load();
+    final apps = [for (final a in (widget.dev['status']?['apps'] as List? ?? [])) if (a['keep'] != true) a as Map];
+    final A = rules['apps'] as Map<String, dynamic>;
+    return Card(
+      margin: const EdgeInsets.fromLTRB(12, 8, 12, 4),
+      child: Padding(
+        padding: const EdgeInsets.all(14),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            const Text('📱 Ứng dụng trên điện thoại', style: TextStyle(fontSize: 18, fontWeight: FontWeight.w600)),
+            const Text(
+              'Chặn hẳn, hoặc cho dùng bao lâu mỗi ngày. Hết giờ thì ứng dụng tạm dừng đến 0:00; điện thoại tự làm '
+              'theo đồng hồ của nó, cả khi mất mạng.',
+              style: TextStyle(color: Colors.grey),
+            ),
+            CheckboxListTile(
+              contentPadding: EdgeInsets.zero,
+              value: rules['no_install'] == true,
+              onChanged: (v) => _edit(() => rules['no_install'] = v == true),
+              title: const Text('Con không tự cài hay gỡ ứng dụng'),
+            ),
+            CheckboxListTile(
+              contentPadding: EdgeInsets.zero,
+              value: rules['no_debug'] == true,
+              onChanged: (v) => _edit(() => rules['no_debug'] = v == true),
+              title: const Text('Chặn tùy chọn nhà phát triển (USB)'),
+            ),
+            if (apps.isEmpty) const Text('Chưa có danh sách ứng dụng.', style: TextStyle(color: Colors.grey)),
+            for (final a in apps)
+              Builder(builder: (_) {
+                final r = A[a['pkg']] as Map?;
+                final v = r?['block'] == true ? 'block' : r?['min'] != null ? '${r!['min']}' : '';
+                final opts = [..._opts, if (!_opts.any((o) => o.$1 == v)) (v, '$v phút/ngày')];
+                return Row(
+                  children: [
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text('${a['off'] == true ? '⏸ ' : ''}${a['app']}'),
+                          if ((a['sec'] ?? 0) > 0)
+                            Text('hôm nay ${dur(a['sec'])}', style: const TextStyle(color: Colors.grey, fontSize: 12)),
+                        ],
+                      ),
+                    ),
+                    DropdownButton<String>(
+                      value: v,
+                      onChanged: (x) => _edit(() {
+                        if (x == null || x.isEmpty) {
+                          A.remove(a['pkg']);
+                        } else {
+                          A[a['pkg']] = x == 'block' ? {'block': true} : {'min': int.parse(x)};
+                        }
+                      }),
+                      items: [for (final (k, n) in opts) DropdownMenuItem(value: k, child: Text(n))],
+                    ),
+                  ],
+                );
+              }),
+            Wrap(
+              spacing: 8,
+              children: [
+                FilledButton(onPressed: () => _save(rules), child: const Text('Lưu')),
+                OutlinedButton(
+                  onPressed: () async {
+                    if (!sure) {
+                      setState(() => sure = true);
+                      Future.delayed(const Duration(seconds: 5), () => mounted ? setState(() => sure = false) : null);
+                      return;
+                    }
+                    setState(() => sure = false);
+                    await _save({'release': true});
+                  },
+                  child: Text(sure ? 'Bấm lần nữa: gỡ hết quy định' : 'Thôi quản lý điện thoại'),
+                ),
               ],
             ),
           ],

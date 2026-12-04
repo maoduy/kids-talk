@@ -17,4 +17,11 @@
             </intent-filter>
         </receiver>
     </application>
+    <!-- Android 11+: see the apps on the home screen (names for screen time, the parents' app rules). -->
+    <queries>
+        <intent>
+            <action android:name="android.intent.action.MAIN" />
+            <category android:name="android.intent.category.LAUNCHER" />
+        </intent>
+    </queries>
 </manifest>

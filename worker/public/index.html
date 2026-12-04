@@ -206,6 +206,22 @@ td.n{text-align:right;white-space:nowrap;color:var(--mute);padding-left:8px}
       <button id="btnExtra">➕ Cho thêm giờ</button>
       <button id="btnExtraOff" class="hide">Thôi cho thêm</button>
     </div>
+    <div class="row" style="align-items:center">
+      <button id="btnOpenToday">🔓 Mở cả hôm nay</button>
+      <button id="btnOpenTodayOff" class="hide">Thôi mở cả hôm nay</button>
+    </div>
+    <div class="mute">Mở cả hôm nay: mở khóa ngay và bỏ qua giờ dùng máy đến 0:00 đêm nay. Bố mẹ vẫn khóa tay được.</div>
+  </div>
+  <div class="card hide" id="appsCard">
+    <div class="big">📱 Ứng dụng trên điện thoại</div>
+    <div class="mute" style="margin:4px 0 8px">Chặn hẳn, hoặc cho dùng bao lâu mỗi ngày. Hết giờ thì ứng dụng tạm dừng đến 0:00; điện thoại tự làm theo đồng hồ của nó, cả khi mất mạng.</div>
+    <label><input type="checkbox" id="polNoInstall"> Con không tự cài hay gỡ ứng dụng</label><br>
+    <label><input type="checkbox" id="polNoDebug"> Chặn tùy chọn nhà phát triển (USB)</label>
+    <div id="appsList" style="margin-top:8px"></div>
+    <div class="row">
+      <button class="pri" id="btnPolicy">Lưu</button>
+      <button id="btnRelease">Thôi quản lý điện thoại</button>
+    </div>
   </div>
   <div class="card">
     <div class="row" style="margin:0;align-items:center"><div class="big" style="flex:1">Màn hình</div><button class="pri" id="btnShot">Chụp ngay</button></div>

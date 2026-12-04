@@ -26,7 +26,8 @@ mình, nên **dữ liệu không đi qua máy chủ của ai khác**.
 | ✅ Việc cần làm | Giao việc có hạn, máy con nhắc khi tới hạn, con đánh dấu xong |
 | 🖥️ Máy con | Đang mở ứng dụng gì, thời gian dùng máy hôm nay, chụp màn hình từ xa |
 | 🔒 Khóa máy | Khóa tài khoản của con đến giờ hẹn hoặc đến khi bố mẹ mở; tự mở khi hết giờ kể cả lúc mất mạng |
-| ⏰ Giờ dùng máy | Đặt giờ được dùng cho từng ngày trong tuần (vd T2–T6 07:00–21:00); ngoài giờ máy tự khóa theo đồng hồ của máy, kể cả lúc mất mạng. "Cho thêm giờ" 15 phút–2 giờ. Khi máy đang khóa, con **vẫn nghe được cuộc gọi của bố mẹ**; gọi xong máy khóa lại |
+| ⏰ Giờ dùng máy | Đặt giờ được dùng cho từng ngày trong tuần (vd T2–T6 07:00–21:00); ngoài giờ máy tự khóa theo đồng hồ của máy, kể cả lúc mất mạng. "Cho thêm giờ" 15 phút–2 giờ; "Mở cả hôm nay" mở khóa ngay và bỏ qua giờ dùng máy đến 0:00. Khi máy đang khóa, con **vẫn nghe được cuộc gọi của bố mẹ**; gọi xong máy khóa lại |
+| 📱 Ứng dụng trên điện thoại | Android: chặn từng ứng dụng hoặc cho dùng bao nhiêu phút mỗi ngày; con không gỡ được ứng dụng, không khôi phục cài đặt gốc (chế độ Device Owner, không cần root, xem [`agent-mobile/`](agent-mobile/README.md)) |
 | 👨‍👩‍👧‍👦 Nhiều con | Mỗi con một máy; nhắn/gọi một máy hoặc tất cả; Bố và Mẹ đăng nhập riêng (passkey) |
 
 Máy con: **Ubuntu 24.04 (GNOME)**, **Windows 11**, hoặc **điện thoại Android / iPhone** của con (xem
@@ -78,6 +79,7 @@ dùng khóa khác nhau.
 | Ứng dụng đang mở, tiêu đề cửa sổ, thời gian dùng máy | Máy online lúc nào; tên các máy |
 | Ảnh màn hình | Có lệnh chụp, lúc nào |
 | Ảnh và tệp gửi trong tin nhắn, tên tệp | Là ảnh hay tệp, dung lượng |
+| Danh sách ứng dụng trên điện thoại của con, quy định cho từng ứng dụng | Có quy định, lúc nào đổi |
 | Âm thanh cuộc gọi (WebRTC DTLS-SRTP) và thông tin bắt tay cuộc gọi | Có cuộc gọi, ai gọi ai, bao lâu |
 
 - Dữ liệu bị sửa trên đường đi thì bị phát hiện (GCM có xác thực). Khi đã có khóa, máy của con **bỏ qua**
@@ -203,7 +205,8 @@ Free and open source (AGPL-3.0). Every family runs its own relay on its own free
 | ✅ Tasks | Tasks with due times, reminders on the computer, the child ticks them off |
 | 🖥️ Computer | Current app, today's screen time, remote screenshot |
 | 🔒 Hard lock | Disables the child's account until a time or until unlocked; unlocks on time even offline |
-| ⏰ Allowed hours | Allowed hours per weekday; outside them the device locks itself by its own clock, also offline. "Cho thêm giờ" grants 15 min–2 h. A locked device still takes the parents' calls: the lock steps aside for the call and comes back after it |
+| ⏰ Allowed hours | Allowed hours per weekday; outside them the device locks itself by its own clock, also offline. "Cho thêm giờ" grants 15 min–2 h; "Mở cả hôm nay" (open for today) unlocks now and ignores the allowed hours until midnight. A locked device still takes the parents' calls: the lock steps aside for the call and comes back after it |
+| 📱 Phone apps | Android: block an app or allow it N minutes a day; the child cannot uninstall the app or factory-reset the phone (Device Owner mode, no root, see [`agent-mobile/`](agent-mobile/README.md)) |
 | 👨‍👩‍👧‍👦 Several children | One computer per child; message/call one or all; Dad and Mom sign in separately (passkeys) |
 
 Child's device: **Ubuntu 24.04 (GNOME)**, **Windows 11**, or the child's **Android phone / iPhone** (see

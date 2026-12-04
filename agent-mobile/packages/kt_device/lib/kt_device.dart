@@ -44,6 +44,24 @@ class KtDevice {
   /// Android: take transient audio focus (other apps pause) / give it back.
   static Future<void> focus(bool on) => _call('focus', {'on': on});
 
+  /// Android Device Owner (set once with adb on a freshly reset phone): manage the child's apps.
+  static Future<bool> owner() async => await _call<bool>('owner') ?? false;
+
+  /// The apps the child can open: [{pkg, app, keep: never paused, off: paused now}].
+  static Future<List<Map<String, dynamic>>> apps() async =>
+      [for (final a in await _call<List>('apps') ?? const []) Map<String, dynamic>.from(a as Map)];
+
+  /// Pause (on) or unpause apps; returns the packages that could not be changed.
+  static Future<List<String>> suspend(List<String> pkgs, bool on) async =>
+      List<String>.from(await _call<List>('suspend', {'pkgs': pkgs, 'on': on}) ?? pkgs);
+
+  /// Protect this app, block factory reset / safe mode / new users; optional: no installs, no developer options.
+  static Future<bool> harden({required bool noInstall, required bool noDebug}) async =>
+      await _call<bool>('harden', {'no_install': noInstall, 'no_debug': noDebug}) ?? false;
+
+  /// Give the phone back: unpause `pkgs`, lift every restriction, stop being Device Owner.
+  static Future<bool> release(List<String> pkgs) async => await _call<bool>('release', {'pkgs': pkgs}) ?? false;
+
   /// iOS: ask for notifications and register for Apple push. {token, sandbox} or {error}; null on Android.
   static Future<Map<String, dynamic>?> registerPush() async {
     final r = await _call<Map>('registerPush');

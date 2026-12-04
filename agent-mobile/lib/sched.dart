@@ -3,6 +3,14 @@
 
 const schedDays = [(1, 'T2'), (2, 'T3'), (3, 'T4'), (4, 'T5'), (5, 'T6'), (6, 'T7'), (0, 'CN')];
 
+String ymd(DateTime d) =>
+    '${d.year.toString().padLeft(4, '0')}-${d.month.toString().padLeft(2, '0')}-${d.day.toString().padLeft(2, '0')}';
+
+/// "Mở cả hôm nay": a parent opened the device for today (open_day = the device's local date).
+bool openToday(Object? S, [int? t]) =>
+    S is Map && S['open_day'] is String &&
+    S['open_day'] == ymd(DateTime.fromMillisecondsSinceEpoch(t ?? DateTime.now().millisecondsSinceEpoch));
+
 /// Allowed hours ("giờ dùng máy"): {on, days: {"0".."6" (0 = Sunday): [["07:00","21:00"], …]}, extra_until}.
 /// Returns (locked now by the schedule, when it opens again). Decided by the phone's clock, also offline.
 (bool, int?) schedState(Object? S, [int? t]) {
@@ -10,6 +18,7 @@ const schedDays = [(1, 'T2'), (2, 'T3'), (3, 'T4'), (4, 'T5'), (5, 'T6'), (6, 'T
   t ??= DateTime.now().millisecondsSinceEpoch;
   final extra = S['extra_until'] as int?;
   if (extra != null && t < extra) return (false, null);
+  if (openToday(S, t)) return (false, null);
   int mins(String x) => int.parse(x.substring(0, 2)) * 60 + int.parse(x.substring(3, 5));
   List<List<String>> win(int day) => [
     for (final w in (S['days'] as Map?)?['$day'] as List? ?? []) [w[0] as String, w[1] as String],

@@ -369,7 +369,14 @@ class Agent {
         'charging': bat['charging'],
         'usage': usage['access'] == true,
         'admin': await KtDevice.adminActive(),
+        if (Platform.isAndroid) 'owner': await KtDevice.owner(),
       },
+      // Device Owner: the apps the child can open, with today's time, so the parents can set rules for each.
+      if (Platform.isAndroid && await KtDevice.owner())
+        'apps': [
+          for (final a in await KtDevice.apps())
+            {...a, 'sec': (usage['pkgs'] as Map?)?[a['pkg']] ?? 0},
+        ],
       if (usage['access'] == true)
         'today': [
           for (final a in usage['today'] as List) {'app': a['app'], 'sec': a['sec'], 'titles': []},
@@ -416,7 +423,9 @@ class Agent {
       st['lock_want'] = L;
     }
     if (res['sched'] is Map) st['sched'] = res['sched'];
+    if (res.containsKey('policy')) await _takePolicy(res['policy']);
     await reconcileLock();
+    await applyApps(force: true);
 
     // messages
     final known = {for (final m in st['messages'] as List) m['id']: m};
@@ -745,6 +754,74 @@ class Agent {
         await KtDevice.lockNow();
       }
     }
+  }
+
+  // ------------------------------------------------------------------ apps (Android Device Owner)
+  // The parents' rules: {apps: {pkg: {block: true} | {min: N a day}}, no_install, no_debug, release}, sealed with
+  // the family key. Applied here by the phone's own usage data, so also offline; usage starts again at midnight,
+  // which unpauses the apps that reached their daily time.
+  Future<void> _takePolicy(Object? raw) async {
+    if (raw is! Map || raw['p'] is! String) {
+      st['policy'] = <String, dynamic>{};
+      return;
+    }
+    final text = await e2e.openText(raw['p'] as String);
+    if (text == null) return log('policy: not sealed with the family key, ignored');
+    try {
+      st['policy'] = {...jsonDecode(text) as Map<String, dynamic>, 'at': raw['at']};
+    } catch (_) {
+      log('policy: bad json');
+    }
+  }
+
+  int _appsAt = 0;
+  Future<void> applyApps({bool force = false}) async {
+    if (!Platform.isAndroid || (!force && nowMs() - _appsAt < 30000)) return;
+    _appsAt = nowMs();
+    if (!await KtDevice.owner()) return;
+    final P = Map<String, dynamic>.from(st['policy'] as Map? ?? {});
+    final had = Set<String>.from(st['paused'] as List? ?? []);
+    if (P['release'] == true) {
+      // Once per "Thôi quản lý" (its time): the phone may be set up as Device Owner again later.
+      if (st['released'] == P['at']) return;
+      if (await KtDevice.release(had.toList())) {
+        st['released'] = P['at'];
+        log('device owner released');
+        st['paused'] = [];
+        st.remove('hardened');
+        enqueue({'op': 'msg', 'sender': 'he', 'text': '🔓 Điện thoại đã thôi chế độ quản lý của bố mẹ'});
+      }
+      return;
+    }
+    final hk = '${P['no_install'] == true}|${P['no_debug'] == true}';
+    if (st['hardened'] != hk && await KtDevice.harden(noInstall: P['no_install'] == true, noDebug: P['no_debug'] == true)) {
+      st['hardened'] = hk;
+      log('hardened $hk');
+    }
+    final used = Map<String, dynamic>.from((await KtDevice.usage())['pkgs'] as Map? ?? {});
+    final want = <String>{}, over = <String>{};
+    final rules = Map<String, dynamic>.from(P['apps'] as Map? ?? {});
+    rules.forEach((pkg, r) {
+      if (r is! Map) return;
+      if (r['block'] == true) {
+        want.add(pkg);
+      } else if (r['min'] is num && ((used[pkg] as num?) ?? 0) >= (r['min'] as num) * 60) {
+        want.add(pkg);
+        over.add(pkg);
+      }
+    });
+    final on = want.difference(had).toList(), off = had.difference(want).toList();
+    if (on.isEmpty && off.isEmpty) return;
+    final failed = on.isEmpty ? <String>[] : await KtDevice.suspend(on, true);
+    if (off.isNotEmpty) await KtDevice.suspend(off, false);
+    st['paused'] = want.difference(failed.toSet()).toList();
+    log('apps paused +$on -$off failed $failed');
+    final names = {for (final a in await KtDevice.apps()) a['pkg']: a['app']};
+    for (final pkg in on.where((p) => over.contains(p) && !failed.contains(p))) {
+      enqueue({'op': 'msg', 'sender': 'he', 'text': '⏰ Hết giờ dùng ${names[pkg] ?? pkg} hôm nay'});
+    }
+    await _save();
+    _lastStatus = null; // the parents see the change at the next sync
   }
 
   static String _hhmm(int ms) {

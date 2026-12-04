@@ -9,6 +9,7 @@ import 'package:cryptography/cryptography.dart';
 import '../config.dart';
 import '../e2e.dart';
 import '../relay.dart';
+import '../sched.dart';
 
 const parentLabel = {'bo': 'Bố', 'me': 'Mẹ'};
 const unreadText = '🔒 Không đọc được: điện thoại này chưa có khóa gia đình (Cài đặt → Mã hóa)';
@@ -55,6 +56,13 @@ class ParentApi {
       final lock = d['lock'];
       if (lock is Map && lock['msg'] is String && (lock['msg'] as String).isNotEmpty) {
         lock['msg'] = await _open(lock['msg']) ?? '';
+      }
+      final pol = d['policy'];
+      if (pol is Map && pol['p'] is String) {
+        final p = await _open(pol['p']);
+        try {
+          pol['rules'] = p == null ? null : jsonDecode(p);
+        } catch (_) {}
       }
     }
     return j;
@@ -114,6 +122,14 @@ class ParentApi {
 
   /// "Cho thêm giờ": allowed for `minutes` more whatever the schedule (0 = take it back).
   Future<void> extraTime(String dev, int minutes) async => relay.post('/api/schedule/extra', {'device': dev, 'minutes': minutes});
+
+  /// "Mở cả hôm nay": unlock now and ignore the allowed hours until midnight (on: false takes it back).
+  Future<void> openToday(String dev, bool on) async => relay.post('/api/open-today', {'device': dev, 'on': on, 'day': ymd(DateTime.now())});
+
+  /// Apps on a child's Android phone that runs as Device Owner: {apps: {pkg: {block: true} | {min: N}}, no_install,
+  /// no_debug} or {release: true}. Sealed with the family key.
+  Future<void> policy(String dev, Map rules) async =>
+      relay.post('/api/policy', {'device': dev, 'p': await e2e.encText(jsonEncode(rules))});
 
   Future<void> screenshot(String dev) async => relay.post('/api/command', {'kind': 'shot', 'device': dev});
 
